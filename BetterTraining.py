@@ -7,20 +7,28 @@ import time
 import sqlite3
 import glob
 import urllib.request
+import ssl
 import re
 import json
 import random
+import math
+import webbrowser
 
 # ============================================================
 # ============================================================
 Plugin = 'BetterTraining'
-PluginVersion = '1.01'
+PluginVersion = '1.02'
 
 # ============================================================
 # Globals
 # ============================================================
 enabled = False
 solo = False
+random_area = False
+dont_change_back_to_lower_spots = False
+last_assigned_spot_level = None
+update_available = False
+latest_online_version = ''
 members = 8
 levelOffset = 0
 spots = []
@@ -29,8 +37,6 @@ spot_mode = 'global'
 cached_db_path = None
 client_db3_cache = {}
 hometown_master_check = None
-config_last_mtime = None
-last_mtime_check = 0.0
 use_monstername_as_name = False
 use_mob_level = False
 
@@ -66,10 +72,24 @@ xcontrol_setrange_command = 'SETRADIUS %Range'
 xcontrol_start_delay_ms = 1000
 xcontrol_start_command = 'START'
 
-CONFIG_FILE = os.path.join(
+CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'BetterTraining')
+if not os.path.exists(CONFIG_DIR):
+    _alt_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'Bettertraining')
+    if os.path.exists(_alt_dir):
+        CONFIG_DIR = _alt_dir
+
+OLD_CONFIG_FILE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     Plugin + '_Config.txt'
 )
+SPOTS_FILE = os.path.join(CONFIG_DIR, 'Spots.txt')
+CONFIG_FILE = SPOTS_FILE
+
+def get_character_config_path(char_key):
+    if not char_key:
+        return None
+    safe_name = re.sub(r'[\\/*?:"<>|]', '_', str(char_key).strip())
+    return os.path.join(CONFIG_DIR, '%s.txt' % safe_name)
 
 # ============================================================
 # GUI Tab 1
@@ -79,12 +99,50 @@ tab1 = QtBind.init(__name__, Plugin)
 x = -1
 y = 0
 
+lbl_version_x = 510
+lbl_version = QtBind.createLabel(tab1, '                                              Version: v' + PluginVersion + ('\u00A0' * 150), lbl_version_x, -2)
+btn_update_github = QtBind.createButton(tab1, 'btn_update_github_clicked', ' ⬇ Update Now from Github ', 564, -2000)
 
+def btn_update_github_clicked():
+    global update_available, latest_online_version, lbl_version_x
+    url = "https://raw.githubusercontent.com/chefkoch1837/phBot/main/BetterTraining.py?t=" + str(int(time.time()))
+    log('%s: Downloading update from GitHub...' % Plugin)
+    lbl_version_x = 420
+    QtBind.move(tab1, lbl_version, lbl_version_x, -2)
+    QtBind.setText(tab1, lbl_version, '<font color="orange"><b>Downloading update...</b></font>')
+    try:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req, timeout=10, context=ctx) as response:
+            new_code = response.read().decode('utf-8')
 
-lbl_version = QtBind.createLabel(tab1, '                                      Version: v' + PluginVersion + '            ', 538, -2)
+        if "Plugin = 'BetterTraining'" not in new_code or "PluginVersion" not in new_code:
+            log('%s: Update aborted: Downloaded file seems invalid or incomplete!' % Plugin)
+            QtBind.move(tab1, lbl_version, lbl_version_x, -2)
+            QtBind.setText(tab1, lbl_version, '<font color="red"><b>Update failed: Invalid file!</b></font>')
+            return
 
+        current_file = os.path.abspath(__file__)
+        temp_path = current_file + '.tmp'
+        with open(temp_path, 'w', encoding='utf-8') as f:
+            f.write(new_code)
+        os.replace(temp_path, current_file)
 
-QtBind.createLabel(
+        update_available = False
+        QtBind.move(tab1, btn_update_github, 564, -2000)
+        target_ver = latest_online_version if latest_online_version else 'latest'
+        success_msg = '<font color="green"><b>Updated to v%s! Reload plugins in phBot.</b></font>' % target_ver
+        QtBind.move(tab1, lbl_version, lbl_version_x, -2)
+        QtBind.setText(tab1, lbl_version, success_msg)
+        log('%s: Successfully updated to v%s! Please click "Reload" in the phBot Plugins tab.' % (Plugin, target_ver))
+    except Exception as ex:
+        log('%s: Update failed: %s' % (Plugin, ex))
+        QtBind.move(tab1, lbl_version, lbl_version_x, -2)
+        QtBind.setText(tab1, lbl_version, '<font color="red"><b>Update error! Check log.</b></font>')
+
+lbl_enable = QtBind.createLabel(
     tab1,
     '<b>Enable Spot Changer</b>',
     x + 25,
@@ -103,15 +161,15 @@ checkSolo = QtBind.createCheckBox(
     'checkSolo_clicked',
     'Solo',
     x - 2,
-    y + 20
+    y + 18
 )
 
 # ============================================================
 # Spot Editor
 # ============================================================
-y = 45
+y = 57
 
-QtBind.createLabel(tab1, 'Race:', x + 3, y)
+lbl_race = QtBind.createLabel(tab1, 'Race:', x + 3, y)
 comboRace = QtBind.createCombobox(
     tab1,
     x + 45,
@@ -124,7 +182,7 @@ QtBind.append(tab1, comboRace, 'Europe')
 QtBind.append(tab1, comboRace, 'Chinese')
 
 y += 21
-QtBind.createLabel(tab1, 'Level:', x + 3, y)
+lbl_level = QtBind.createLabel(tab1, 'Level:', x + 3, y)
 editLevel = QtBind.createLineEdit(
     tab1,
     '1',
@@ -142,7 +200,7 @@ checkMobLevel = QtBind.createCheckBox(
 )
 
 y += 21
-QtBind.createLabel(tab1, 'Name:', x + 3, y)
+lbl_name = QtBind.createLabel(tab1, 'Name:', x + 3, y)
 editName = QtBind.createLineEdit(
     tab1,
     '',
@@ -160,7 +218,7 @@ checkMonsterName = QtBind.createCheckBox(
 )
 
 y += 21
-QtBind.createLabel(tab1, 'Range:', x + 3, y)
+lbl_range = QtBind.createLabel(tab1, 'Range:', x + 3, y)
 editRange = QtBind.createLineEdit(
     tab1,
     '75',
@@ -191,37 +249,29 @@ buttonDelete = QtBind.createButton(
 # Spot List
 # ============================================================
 listX = 230
-listY = 0
+listY = 5
 
-QtBind.createLabel(
+lbl_spots = QtBind.createLabel(
     tab1,
     '<b>Spots:</b>',
     listX,
-    listY + 5
+    listY
 )
 
 checkGlobalSpots = QtBind.createCheckBox(
     tab1,
     'checkGlobalSpots_clicked',
     'Global Spots',
-    listX + 50,
-    listY
+    listX - 5,
+    listY + 13
 )
 
 checkServerSpots = QtBind.createCheckBox(
     tab1,
     'checkServerSpots_clicked',
     'Server based Spots',
-    listX + 140,
-    listY
-)
-
-SPOT_HEADER = 'ID   Lvl  Race   Spot (Region,X,Y,Z)  Range  Name'
-QtBind.createLabel(
-    tab1,
-    SPOT_HEADER,
-    listX + 5,
-    listY + 22
+    listX + 90,
+    listY + 13
 )
 
 spotList = QtBind.createList(
@@ -229,19 +279,43 @@ spotList = QtBind.createList(
     listX - 5,
     listY + 35,
     495,
-    200
+    148
+)
+
+checkRandomArea = QtBind.createCheckBox(
+    tab1,
+    'checkRandomArea_clicked',
+    'Take random trainingsarea on change otherwise first will be taken',
+    listX - 5,
+    listY + 182
+)
+
+checkNoDownlevel = QtBind.createCheckBox(
+    tab1,
+    'checkNoDownlevel_clicked',
+    'Dont change back to lower spots',
+    listX - 5,
+    listY + 203
+)
+
+btn_view_map = QtBind.createButton(
+    tab1,
+    'btn_view_map_clicked',
+    ' 🗺 Show on xSROMap ',
+    589,
+    listY + 185
 )
 
 # ============================================================
 # Action Buttons (Walk, Stop, Refresh Spots)
 # ============================================================
-settingsY = 155
+settingsY = 166
 
 btn_walk = QtBind.createButton(tab1, 'btn_walk_clicked', '   Walk to Position     ', 0, settingsY - 3)
 btn_stop = QtBind.createButton(tab1, 'btn_stop_clicked', '        Stop         ', 125, settingsY - 3)
 
-settingsY += 24
-QtBind.createLabel(
+settingsY += 23
+lbl_members = QtBind.createLabel(
     tab1,
     'Party Members:',
     3,
@@ -260,13 +334,13 @@ editMembers = QtBind.createLineEdit(
 btn_refresh_spots = QtBind.createButton(
     tab1,
     'btn_refresh_spots_clicked',
-    ' Refresh Spots ',
+    '   Reload List    ',
     125,
     settingsY - 3
 )
 
-settingsY += 24
-QtBind.createLabel(
+settingsY += 23
+lbl_level_offset = QtBind.createLabel(
     tab1,
     'Level Offset:',
     3,
@@ -282,75 +356,83 @@ editLevelOffset = QtBind.createLineEdit(
     20
 )
 
+btn_spot_manager = QtBind.createButton(
+    tab1,
+    'btn_spot_manager_clicked',
+    'Spot Manager  ',
+    125,
+    settingsY - 3
+)
+
 # ============================================================
 # Chat Control Spot Change
 # ============================================================
-y += 122
-QtBind.createLabel(tab1, 'Send spot change command via party chat.   Variables( Y= %y / X= %x / Z= %z / Region= %r / Range= %Range )', x + 25, y + 6)
+chatY = 251
+lbl_xcontrol_title = QtBind.createLabel(tab1, 'Send spot change command via party chat.   Variables( Y= %y / X= %x / Z= %z / Region= %r / Range= %Range )', x + 25, chatY + 6)
 checkXControl = QtBind.createCheckBox(
     tab1,
     'checkXControl_clicked',
     '',
     x - 2,
-    y
+    chatY
 )
 
-QtBind.createLabel(tab1, 'Stop Bot Command', x + 8, y + 25)
+lbl_xcontrol_stop = QtBind.createLabel(tab1, 'Stop Bot Command', x + 8, chatY + 25)
 editXControlStop = QtBind.createLineEdit(
     tab1,
     'STOP',
     x,
-    y + 40,
+    chatY + 40,
     110,
     20
 )
 
-QtBind.createLabel(tab1, 'Delay (ms)', x + 115, y + 25)
+lbl_xcontrol_delay1 = QtBind.createLabel(tab1, 'Delay (ms)', x + 115, chatY + 25)
 editXControlDelay1 = QtBind.createLineEdit(
     tab1,
     '1000',
     x + 113,
-    y + 40,
+    chatY + 40,
     60,
     20
 )
 
-QtBind.createLabel(tab1, 'Spot change Command', x + 205, y + 25)
+lbl_xcontrol_setpos = QtBind.createLabel(tab1, 'Spot change Command', x + 205, chatY + 25)
 editXControlSetPos = QtBind.createLineEdit(
     tab1,
     'SETPOS x% y% r% z%',
     x + 176,
-    y + 40,
+    chatY + 40,
     185,
     20
 )
 
-QtBind.createLabel(tab1, 'Range change Command', x + 390, y + 25)
+lbl_xcontrol_setrange = QtBind.createLabel(tab1, 'Range change Command', x + 390, chatY + 25)
 editXControlSetRange = QtBind.createLineEdit(
     tab1,
     'SETRADIUS %Range',
     x + 365,
-    y + 40,
+    chatY + 40,
     185,
     20
 )
 
-QtBind.createLabel(tab1, 'Delay (ms)', x + 558, y + 25)
+lbl_xcontrol_delay2 = QtBind.createLabel(tab1, 'Delay (ms)', x + 558, chatY + 25)
 editXControlDelay2 = QtBind.createLineEdit(
     tab1,
     '1000',
     x + 555,
-    y + 40,
+    chatY + 40,
     60,
     20
 )
 
-QtBind.createLabel(tab1, 'Start Bot Command', x + 622, y + 25)
+lbl_xcontrol_start = QtBind.createLabel(tab1, 'Start Bot Command', x + 622, chatY + 25)
 editXControlStart = QtBind.createLineEdit(
     tab1,
     'START',
     x + 620,
-    y + 40,
+    chatY + 40,
     98,
     20
 )
@@ -360,8 +442,184 @@ buttonSaveXControl = QtBind.createButton(
     'saveXControl_clicked',
     'Save',
     x + 722,
-    y + 38
+    chatY + 38
 )
+
+main_view_widgets = [
+    (lbl_version, 510, -2),
+    (lbl_enable, x + 25, 0 + 6),
+    (checkEnable, x - 2, 0),
+    (checkSolo, x - 2, 0 + 18),
+    (lbl_race, x + 3, 57),
+    (comboRace, x + 45, 57 - 3),
+    (lbl_level, x + 3, 78),
+    (editLevel, x + 45, 78 - 3),
+    (checkMobLevel, x + 122, 78 - 5),
+    (lbl_name, x + 3, 99),
+    (editName, x + 45, 99 - 3),
+    (checkMonsterName, x + 122, 99 - 5),
+    (lbl_range, x + 3, 120),
+    (editRange, x + 45, 120 - 3),
+    (buttonAdd, x, 141),
+    (buttonDelete, x + 125, 141),
+    (lbl_spots, listX, listY),
+    (checkGlobalSpots, listX - 5, listY + 13),
+    (checkServerSpots, listX + 90, listY + 13),
+    (spotList, listX - 5, listY + 35),
+    (checkRandomArea, listX - 5, listY + 182),
+    (checkNoDownlevel, listX - 5, listY + 203),
+    (btn_view_map, 589, listY + 185),
+    (btn_walk, 0, 166 - 3),
+    (btn_stop, 125, 166 - 3),
+    (lbl_members, 3, 189),
+    (editMembers, 85, 189 - 3),
+    (btn_refresh_spots, 125, 189 - 3),
+    (lbl_level_offset, 3, 212),
+    (editLevelOffset, 85, 212 - 3),
+    (btn_spot_manager, 125, 212 - 3),
+    (lbl_xcontrol_title, x + 25, chatY + 6),
+    (checkXControl, x - 2, chatY),
+    (lbl_xcontrol_stop, x + 8, chatY + 25),
+    (editXControlStop, x, chatY + 40),
+    (lbl_xcontrol_delay1, x + 115, chatY + 25),
+    (editXControlDelay1, x + 113, chatY + 40),
+    (lbl_xcontrol_setpos, x + 205, chatY + 25),
+    (editXControlSetPos, x + 176, chatY + 40),
+    (lbl_xcontrol_setrange, x + 390, chatY + 25),
+    (editXControlSetRange, x + 365, chatY + 40),
+    (lbl_xcontrol_delay2, x + 558, chatY + 25),
+    (editXControlDelay2, x + 555, chatY + 40),
+    (lbl_xcontrol_start, x + 622, chatY + 25),
+    (editXControlStart, x + 620, chatY + 40),
+    (buttonSaveXControl, x + 722, chatY + 38),
+]
+
+# ============================================================
+# Spot Manager Native GUI (Tab 1 Sub-View, 100% QtBind)
+# ============================================================
+HIDE_Y = -2000
+
+# Top navigation
+sm_btn_back = QtBind.createButton(tab1, 'sm_btn_back_clicked', ' < Back to Settings ', 0, HIDE_Y )
+sm_lbl_title = QtBind.createLabel(tab1, '<b>Server Spots Moblist & Spot Manager</b>', 115, HIDE_Y + 5)
+sm_lbl_db = QtBind.createLabel(tab1, 'DB:' + ('\u00A0' * 80), 370, HIDE_Y + 5)
+
+# Left Column: Mob Filter & List (Width 265)
+sm_lbl_search = QtBind.createLabel(tab1, 'Find:', 2, HIDE_Y + 28)
+sm_edit_search = QtBind.createLineEdit(tab1, '', 30, HIDE_Y + 25, 60, 20)
+sm_lbl_lv = QtBind.createLabel(tab1, 'Lv:', 94, HIDE_Y + 28)
+sm_edit_min_lv = QtBind.createLineEdit(tab1, '1', 112, HIDE_Y + 25, 27, 20)
+sm_lbl_dash = QtBind.createLabel(tab1, '-', 142, HIDE_Y + 28)
+sm_edit_max_lv = QtBind.createLineEdit(tab1, '140', 149, HIDE_Y + 25, 27, 20)
+sm_btn_filter = QtBind.createButton(tab1, 'sm_btn_filter_clicked', '   Filter   ', 182, HIDE_Y + 24)
+sm_btn_reset = QtBind.createButton(tab1, 'sm_btn_reset_clicked', '                     Show all                     ', 2, HIDE_Y + 46)
+sm_btn_unselect_all = QtBind.createButton(tab1, 'sm_btn_unselect_all_clicked', 'Unselect all', 182, HIDE_Y + 46)
+
+sm_mob_list = QtBind.createList(tab1, 2, HIDE_Y + 68, 265, 230)
+sm_lbl_mob_count = QtBind.createLabel(tab1, '00000 selected 00000 mobs shown (00000 total)' + ('\u00A0' * 100), 2, HIDE_Y + 277)
+
+# Middle Column: Add Settings & Action Buttons (Width ~124, x=270)
+sm_lbl_add_opts = QtBind.createLabel(tab1, '<b>Add Settings:</b>', 270, HIDE_Y + 28)
+sm_lbl_race = QtBind.createLabel(tab1, 'Race:', 270, HIDE_Y + 50)
+sm_combo_race = QtBind.createCombobox(tab1, 308, HIDE_Y + 47, 82, 20)
+QtBind.append(tab1, sm_combo_race, 'All')
+QtBind.append(tab1, sm_combo_race, 'Chinese')
+QtBind.append(tab1, sm_combo_race, 'Europe')
+
+sm_lbl_range = QtBind.createLabel(tab1, 'Range:', 270, HIDE_Y + 73)
+sm_edit_range = QtBind.createLineEdit(tab1, '75', 312, HIDE_Y + 70, 38, 20)
+
+sm_btn_add_global = QtBind.createButton(tab1, 'sm_btn_add_global_clicked', ' Add to Global Spot > ', 269, HIDE_Y + 123)
+sm_btn_rem_selected = QtBind.createButton(tab1, 'sm_btn_rem_selected_clicked', '    Remove Selected    ', 269, HIDE_Y + 146)
+sm_btn_add_server = QtBind.createButton(tab1, 'sm_btn_add_server_clicked', ' Add to Server Spot > ', 269, HIDE_Y + 169)
+sm_btn_view_map = QtBind.createButton(tab1, 'sm_btn_view_map_clicked', '🗺 Show on xSROMap', 269, HIDE_Y + 192)
+
+sm_lbl_status = QtBind.createLabel(tab1, 'Ready' + ('\u00A0' * 80), 270, HIDE_Y + 222)
+
+# Right Column: Global Spots & Server Based Spots (Width ~340, x=398)
+sm_btn_all_global = QtBind.createButton(tab1, 'sm_btn_all_global_clicked', '[x] All', 642, HIDE_Y -2)
+sm_global_list = QtBind.createList(tab1, 396, HIDE_Y + 22, 328, 135)
+
+
+sm_btn_all_server = QtBind.createButton(tab1, 'sm_btn_all_server_clicked', '[x] All', 642, HIDE_Y + 290)
+sm_server_list = QtBind.createList(tab1, 396, HIDE_Y + 157, 328, 135)
+
+sm_lbl_spots_count = QtBind.createLabel(tab1, 'Global: 000 spots | Server: 000 spots' + ('\u00A0' * 100), 398, HIDE_Y + 277)
+
+spot_mgr_widgets = [
+    (sm_btn_back, 0, -2),
+    (sm_lbl_title, 115, -3),
+    (sm_lbl_db, 400, -3),
+    (sm_lbl_search, 2, 28),
+    (sm_edit_search, 30, 25),
+    (sm_lbl_lv, 94, 28),
+    (sm_edit_min_lv, 112, 25),
+    (sm_lbl_dash, 142, 28),
+    (sm_edit_max_lv, 149, 25),
+    (sm_btn_filter, 182, 24),
+    (sm_btn_reset, 0, 46),
+    (sm_btn_unselect_all, 182, 46),
+    (sm_mob_list, 0, 68),
+    (sm_lbl_mob_count, 0, 298),
+    (sm_lbl_add_opts, 270, 28),
+    (sm_lbl_race, 270, 50),
+    (sm_combo_race, 308, 47),
+    (sm_lbl_range, 270, 73),
+    (sm_edit_range, 312, 70),
+    (sm_btn_add_global, 269, 123),
+    (sm_btn_rem_selected, 269, 146),
+    (sm_btn_add_server, 269, 169),
+    (sm_btn_view_map, 269, 192),
+    (sm_lbl_status, 270, 222),
+    (sm_btn_all_global, 642, -2),
+    (sm_global_list, 394, 22),
+    (sm_btn_all_server, 642, 290),
+    (sm_server_list, 394, 157),
+    (sm_lbl_spots_count, 398, 298),
+]
+
+current_view = 'main'
+
+def switch_view(view_name):
+    global current_view
+    if view_name == 'spot_manager':
+        current_view = 'spot_manager'
+        for w, orig_x, orig_y in main_view_widgets:
+            QtBind.move(tab1, w, orig_x, orig_y - 2000)
+        for w, orig_x, orig_y in spot_mgr_widgets:
+            QtBind.move(tab1, w, orig_x, orig_y)
+        if update_available:
+            QtBind.move(tab1, btn_update_github, 564, -2000)
+
+        # Default mob range: character level +- 5
+        char_lv = None
+        try:
+            cdata = get_character_data()
+            if cdata and 'level' in cdata and cdata['level']:
+                char_lv = int(cdata['level'])
+        except Exception:
+            pass
+        if char_lv and char_lv > 0:
+            QtBind.setText(tab1, sm_edit_min_lv, str(max(1, char_lv - 5)))
+            QtBind.setText(tab1, sm_edit_max_lv, str(char_lv + 5))
+
+        sm_load_db_mobs()
+        sm_refresh_spots()
+        start_sm_click_timer()
+    else:
+        current_view = 'main'
+        stop_sm_click_timer()
+        for w, orig_x, orig_y in spot_mgr_widgets:
+            QtBind.move(tab1, w, orig_x, orig_y - 2000)
+        for w, orig_x, orig_y in main_view_widgets:
+            if w == lbl_version:
+                QtBind.move(tab1, w, lbl_version_x, orig_y)
+            else:
+                QtBind.move(tab1, w, orig_x, orig_y)
+        if update_available:
+            QtBind.move(tab1, btn_update_github, 564, 16)
+        update_active_spots()
+        refresh_spot_list()
 
 # ============================================================
 # Helper
@@ -568,6 +826,8 @@ def get_default_character_settings():
         'spot_mode': 'global',
         'last_server_db': '',
         'solo': False,
+        'random_area': False,
+        'dont_change_back_to_lower_spots': False,
         'members': 8,
         'levelOffset': 0,
         'xcontrol_enabled': False,
@@ -597,6 +857,8 @@ def load_character_settings():
     global enabled
     global spot_mode
     global solo
+    global random_area
+    global dont_change_back_to_lower_spots
     global members
     global levelOffset
     global current_character
@@ -632,11 +894,24 @@ def load_character_settings():
                     character_settings[character][key] = value
         migrated_legacy_runtime = True
 
+    char_file = get_character_config_path(character)
+    if legacy_name != character:
+        legacy_file = get_character_config_path(legacy_name)
+        if legacy_file and os.path.exists(legacy_file) and not os.path.exists(char_file):
+            try:
+                os.replace(legacy_file, char_file)
+            except Exception:
+                pass
+
+    if char_file and os.path.exists(char_file):
+        _, loaded_set = _read_character_file(char_file)
+        if loaded_set:
+            character_settings[character] = loaded_set
+    elif character not in character_settings:
+        character_settings[character] = get_default_character_settings()
+
     current_character = character
     loading_character_settings = True
-
-    if character not in character_settings:
-        character_settings[character] = get_default_character_settings()
 
     settings = character_settings[character]
     enabled = settings['enabled']
@@ -655,6 +930,8 @@ def load_character_settings():
         BUY_GOLD_THRESHOLD = 0
 
     solo = settings['solo']
+    random_area = bool(settings.get('random_area', False))
+    dont_change_back_to_lower_spots = bool(settings.get('dont_change_back_to_lower_spots', False))
     members = settings['members']
     levelOffset = settings['levelOffset']
 
@@ -668,6 +945,8 @@ def load_character_settings():
 
     QtBind.setChecked(tab1, checkEnable, enabled)
     QtBind.setChecked(tab1, checkSolo, solo)
+    QtBind.setChecked(tab1, checkRandomArea, random_area)
+    QtBind.setChecked(tab1, checkNoDownlevel, dont_change_back_to_lower_spots)
     QtBind.setText(tab1, editMembers, str(members))
     QtBind.setText(tab1, editLevelOffset, str(levelOffset))
     QtBind.setChecked(tab1, checkXControl, xcontrol_enabled)
@@ -681,7 +960,7 @@ def load_character_settings():
 
     load_xcontrol_tab1()
     if 'tab2' in globals():
-        _hometown_refresh_tab1()
+        _hometown_refresh_tab2()
 
     update_active_spots()
 
@@ -713,6 +992,8 @@ def save_character_settings():
     if db_file:
         settings['last_server_db'] = db_file
     settings['solo'] = solo
+    settings['random_area'] = bool(random_area)
+    settings['dont_change_back_to_lower_spots'] = bool(dont_change_back_to_lower_spots)
     settings['members'] = members
     settings['levelOffset'] = levelOffset
     settings['buy_items_enabled'] = bool(buy_items_enabled)
@@ -738,12 +1019,14 @@ def save_character_settings():
 # Action Buttons Logic
 # ============================================================
 def btn_walk_clicked():
+    global last_assigned_spot_level
     index = QtBind.currentIndex(tab1, spotList)
     if index < 0 or index >= len(spots):
         log('%s: Please select a spot from the list first!' % Plugin)
         return
 
     spot = spots[index]
+    last_assigned_spot_level = spot.get('level')
     log('%s: Generating path to [%s]...' % (Plugin, spot['name']))
 
     stop_script()
@@ -777,6 +1060,66 @@ def btn_refresh_spots_clicked():
     except Exception as ex:
         log('%s: Error refreshing spots: %s' % (Plugin, ex))
 
+def btn_spot_manager_clicked():
+    switch_view('spot_manager')
+
+def sm_btn_back_clicked():
+    switch_view('main')
+
+def open_spot_in_map(x, y, z, region, name=''):
+    try:
+        r = int(region)
+        # SRO 16-bit region: Caves/Dungeons have bit 15 set (32768..65535).
+        # In phBot / signed short, they appear as negative numbers (e.g. -30000, -32767).
+        # xSROMap expects unsigned region (0..65535).
+        r_unsigned = (r & 0xFFFF) if r < 0 else r
+        x_sec = r_unsigned & 0xFF
+        y_sec = (r_unsigned >> 8) & 0xFF
+
+        fx, fy, fz = float(x), float(y), float(z)
+
+        # URL format: ?x=X&y=Y&z=Z&region=Region
+        if r_unsigned < 32768:
+            # World Map:
+            # Sector base is 135 in X, 92 in Y
+            base_x = (x_sec - 135) * 192.0
+            base_y = (y_sec - 92) * 192.0
+            url_x = int(round((fx - base_x) * 10.0))
+            url_y = int(round((fy - base_y) * 10.0))
+            url_z = int(round(fz * 10.0))
+        else:
+            # Cave / Dungeon (region >= 32768):
+            # Official JellyBitz xSROMap synchronization formula for phBot:
+            # phBot_posX = ((region & 0xFF) - 128) * 192 + x / 10
+            # phBot_posY = ((region >> 8) - 128) * 192 + y / 10
+            # Reverse:
+            base_x = (x_sec - 128) * 192.0
+            base_y = (y_sec - 128) * 192.0
+            url_x = int(round((fx - base_x) * 10.0))
+            url_y = int(round((fy - base_y) * 10.0))
+            url_z = int(round(fz))
+
+        url = 'https://jellybitz.github.io/xSROMap/?x=%d&y=%d&z=%d&region=%d' % (
+            url_x, url_y, url_z, r_unsigned
+        )
+        log('%s: Open JellyBitz xSROMap %s' % (Plugin, url))
+        webbrowser.open_new_tab(url)
+    except Exception as ex:
+        log('%s: Error opening map: %s' % (Plugin, ex))
+
+def btn_view_map_clicked():
+    idx = QtBind.currentIndex(tab1, spotList)
+    if 0 <= idx < len(spots):
+        s = spots[idx]
+        open_spot_in_map(s.get('x', 0), s.get('y', 0), s.get('z', 0), s.get('r', 0), s.get('name', 'Spot'))
+        return
+
+    pos = get_position()
+    if pos:
+        open_spot_in_map(pos['x'], pos['y'], pos['z'], pos['region'], 'Current Position')
+    else:
+        log('%s: Please select a spot from the list first!' % Plugin)
+
 # ============================================================
 # Tab 1 Callbacks
 # ============================================================
@@ -804,37 +1147,29 @@ def checkSolo_clicked(checked):
     else:
         log('%s: Party mode enabled for [%s]' % (Plugin, current_character))
 
-def saveMembers_clicked():
-    global members
-    value = QtBind.text(tab1, editMembers)
-    try:
-        value = int(value)
-    except:
-        log('%s: Invalid party member value!' % Plugin)
-        QtBind.setText(tab1, editMembers, str(members))
+def checkRandomArea_clicked(checked):
+    global random_area
+    if loading_character_settings:
         return
-    value = max(1, min(8, value))
-    members = value
-    QtBind.setText(tab1, editMembers, str(members))
+    random_area = bool(checked)
     save_character_settings()
     save_config()
-    log('%s: Party members for [%s] = %d' % (Plugin, current_character, members))
+    if random_area:
+        log('%s: Take random trainingsarea on change enabled for [%s]' % (Plugin, current_character))
+    else:
+        log('%s: Take random trainingsarea on change disabled for [%s]' % (Plugin, current_character))
 
-def saveLevelOffset_clicked():
-    global levelOffset
-    value = QtBind.text(tab1, editLevelOffset)
-    try:
-        value = int(value)
-    except:
-        log('%s: Invalid level offset!' % Plugin)
-        QtBind.setText(tab1, editLevelOffset, str(levelOffset))
+def checkNoDownlevel_clicked(checked):
+    global dont_change_back_to_lower_spots
+    if loading_character_settings:
         return
-    value = max(-255, min(255, value))
-    levelOffset = value
-    QtBind.setText(tab1, editLevelOffset, str(levelOffset))
+    dont_change_back_to_lower_spots = bool(checked)
     save_character_settings()
     save_config()
-    log('%s: Level offset for [%s] = %+d' % (Plugin, current_character, levelOffset))
+    if dont_change_back_to_lower_spots:
+        log('%s: Prevent changing to lower spots on downlevel enabled for [%s]' % (Plugin, current_character))
+    else:
+        log('%s: Prevent changing to lower spots on downlevel disabled for [%s]' % (Plugin, current_character))
 
 # ============================================================
 # Chat Control Settings
@@ -978,12 +1313,12 @@ def clamp_number(value, minimum, maximum):
 def useMonsterName_clicked(checked):
     global use_monstername_as_name
     use_monstername_as_name = bool(checked)
-    save_config()
+    save_spots_file()
 
 def useMobLevel_clicked(checked):
     global use_mob_level
     use_mob_level = bool(checked)
-    save_config()
+    save_spots_file()
 
 def _resolve_monster_info(monster, db_conn=None):
     if not isinstance(monster, dict):
@@ -1172,12 +1507,12 @@ def addSpot_clicked():
     sec_spots.append(spot)
     sec_spots.sort(key=lambda s: (s['level'], s['race']))
     update_active_spots()
-    save_config()
+    save_spots_file()
     log('%s: Added spot [%s] to [%s] Race=%s Level=%d Region=%d X=%d Y=%d Z=%d Range=%d' %
         (Plugin, name, active_sec, race, level, region, pos_x, pos_y, pos_z, radius))
     QtBind.setText(tab1, editName, '')
     QtBind.setText(tab1, editLevel, '1')
-    QtBind.setText(tab1, editRange, '50')
+    QtBind.setText(tab1, editRange, '75')
 
 def deleteSpot_clicked():
     active_sec = get_active_spot_section()
@@ -1188,37 +1523,42 @@ def deleteSpot_clicked():
         return
     deleted_spot = sec_spots.pop(index)
     update_active_spots()
-    save_config()
+    save_spots_file()
     log('%s: Deleting spot [%s] from [%s]' % (Plugin, deleted_spot['name'], active_sec))
 
 def refresh_spot_list():
     QtBind.clear(tab1, spotList)
+    if not spots:
+        return
     nbsp = '\u00a0'
-    rows = []
-    for index, spot in enumerate(spots):
-        rows.append({
-            'id': str(index),
-            'level': str(spot['level']),
-            'race': str(spot['race']),
-            'spot': 'Spot %d,%d,%d,%d' % (spot['r'], spot['x'], spot['y'], spot['z']),
-            'range': str(spot['radius']),
-            'name': str(spot['name'])
-        })
-    id_width = max((len(row['id']) for row in rows), default=2)
-    level_width = max((len(row['level']) for row in rows), default=3)
-    race_width = max((len(row['race']) for row in rows), default=len('Chinese'))
-    spot_width = max((len(row['spot']) for row in rows), default=len('Spot (Region,X,Y,Z)'))
-    range_width = max((len(row['range']) for row in rows), default=3)
+    fig_space = '\u2007'
+    max_id_len = max(2, len(str(len(spots))))
+    max_lvl_len = max(2, max((len(str(s.get('level', 1))) for s in spots), default=2))
+    max_rng_len = max(2, max((len(str(s.get('radius', 50))) for s in spots), default=2))
 
-    for row in rows:
-        text = (
-            row['id'] + nbsp * (id_width - len(row['id']) + 3) +
-            'Lvl ' + row['level'] + nbsp * (level_width - len(row['level']) + 2) +
-            'Race ' + row['race'] + nbsp * (race_width - len(row['race']) + 3) +
-            row['spot'] + nbsp * (spot_width - len(row['spot']) + 2) +
-            'Range ' + row['range'] + nbsp * (range_width - len(row['range']) + 2) +
-            row['name']
+    for index, spot in enumerate(spots, start=1):
+        idx_str = str(index).rjust(max_id_len, '0')
+        lvl_str = str(spot.get('level', 1)).rjust(max_lvl_len, fig_space)
+        r_str = str(spot.get('r', 0)).rjust(6, fig_space)
+        x_str = str(spot.get('x', 0)).rjust(6, fig_space)
+        y_str = str(spot.get('y', 0)).rjust(6, fig_space)
+        z_str = str(spot.get('z', 0)).rjust(6, fig_space)
+        rng_str = str(spot.get('radius', 50)).rjust(max_rng_len, fig_space)
+        race_str = str(spot.get('race', 'All')).ljust(7)
+        name_str = str(spot.get('name', 'Unnamed'))
+
+        raw_line = '[%s]  Lv.%s  [%s,%s,%s,%s]  Range %s  %s  %s' % (
+            idx_str,
+            lvl_str,
+            r_str,
+            x_str,
+            y_str,
+            z_str,
+            rng_str,
+            race_str,
+            name_str
         )
+        text = raw_line.replace(' ', nbsp)
         QtBind.append(tab1, spotList, text)
 
 # ============================================================
@@ -1234,9 +1574,13 @@ def get_character_race():
 
 def get_available_spots():
     race = get_character_race()
+    if not race:
+        return []
+    race_lower = race.lower()
     available = []
     for spot in spots:
-        if spot['race'] == race or spot['race'] == 'All':
+        s_race = str(spot.get('race', 'All')).strip().lower()
+        if s_race == 'all' or s_race == race_lower:
             available.append(spot)
     return available
 
@@ -1361,6 +1705,7 @@ def finish_forced_return():
 
 def check_level(level):
     global area_change_pending
+    global last_assigned_spot_level
 
     if globals().get('buy_items_state') is not None or globals().get('hometown_state') is not None:
         return
@@ -1375,20 +1720,116 @@ def check_level(level):
 
     effective_level = max(1, min(255, level + levelOffset))
     eligible_spots = [spot for spot in available_spots if spot['level'] <= effective_level]
-    if eligible_spots:
-        newArea = max(eligible_spots, key=lambda spot: spot['level'])
-    else:
-        newArea = min(available_spots, key=lambda spot: spot['level'])
-
     currentArea = get_training_area() or {}
+
+    if eligible_spots:
+        highest_level = max(spot['level'] for spot in eligible_spots)
+        candidate_spots = [spot for spot in eligible_spots if spot['level'] == highest_level]
+
+        if random_area and len(candidate_spots) > 1:
+            current_candidate = None
+            for s in candidate_spots:
+                try:
+                    if (
+                        int(currentArea.get('region', -1)) == int(s.get('r', -2))
+                        and abs(float(currentArea.get('x', 0)) - float(s.get('x', 0))) < 3.0
+                        and abs(float(currentArea.get('y', 0)) - float(s.get('y', 0))) < 3.0
+                    ):
+                        current_candidate = s
+                        break
+                except Exception:
+                    continue
+
+            if current_candidate is not None:
+                newArea = current_candidate
+            else:
+                newArea = random.choice(candidate_spots)
+        else:
+            newArea = candidate_spots[0]
+    else:
+        lowest_level = min(spot['level'] for spot in available_spots)
+        lowest_spots = [spot for spot in available_spots if spot['level'] == lowest_level]
+
+        if random_area and len(lowest_spots) > 1:
+            current_lowest = None
+            for s in lowest_spots:
+                try:
+                    if (
+                        int(currentArea.get('region', -1)) == int(s.get('r', -2))
+                        and abs(float(currentArea.get('x', 0)) - float(s.get('x', 0))) < 3.0
+                        and abs(float(currentArea.get('y', 0)) - float(s.get('y', 0))) < 3.0
+                    ):
+                        current_lowest = s
+                        break
+                except Exception:
+                    continue
+
+            if current_lowest is not None:
+                newArea = current_lowest
+            else:
+                newArea = random.choice(lowest_spots)
+        else:
+            newArea = lowest_spots[0]
+
     if (
-        currentArea.get('x') == newArea['x']
-        and currentArea.get('y') == newArea['y']
-        and currentArea.get('z') == newArea['z']
-        and currentArea.get('region') == newArea['r']
+        (currentArea.get('x') == newArea['x']
+         and currentArea.get('y') == newArea['y']
+         and currentArea.get('z') == newArea['z']
+         and currentArea.get('region') == newArea['r'])
+        or (
+            int(currentArea.get('region', -1)) == int(newArea.get('r', -2))
+            and abs(float(currentArea.get('x', 0)) - float(newArea.get('x', 0))) < 3.0
+            and abs(float(currentArea.get('y', 0)) - float(newArea.get('y', 0))) < 3.0
+        )
     ):
         return
 
+    if dont_change_back_to_lower_spots:
+        current_spot = None
+        for s in available_spots:
+            try:
+                if (
+                    int(currentArea.get('region', -1)) == int(s.get('r', -2))
+                    and abs(float(currentArea.get('x', 0)) - float(s.get('x', 0))) < 3.0
+                    and abs(float(currentArea.get('y', 0)) - float(s.get('y', 0))) < 3.0
+                ):
+                    current_spot = s
+                    break
+            except Exception:
+                continue
+
+        if current_spot is None:
+            for sec_spots in spots_by_section.values():
+                for s in sec_spots:
+                    try:
+                        if (
+                            int(currentArea.get('region', -1)) == int(s.get('r', -2))
+                            and abs(float(currentArea.get('x', 0)) - float(s.get('x', 0))) < 3.0
+                            and abs(float(currentArea.get('y', 0)) - float(s.get('y', 0))) < 3.0
+                        ):
+                            current_spot = s
+                            break
+                    except Exception:
+                        continue
+                if current_spot is not None:
+                    break
+
+        current_spot_level = None
+        current_spot_name = 'Current Spot'
+        if current_spot is not None:
+            current_spot_level = current_spot.get('level')
+            current_spot_name = current_spot.get('name', 'Current Spot')
+            last_assigned_spot_level = current_spot_level
+        elif last_assigned_spot_level is not None:
+            current_spot_level = last_assigned_spot_level
+            current_spot_name = 'Last Spot'
+
+        if current_spot_level is not None and newArea['level'] < current_spot_level:
+            log('%s: Downlevel detected (Level %d). Keeping [%s] (Spot Level %d) instead of changing back to lower spot [%s] (Spot Level %d).' %
+                (Plugin, level, current_spot_name, current_spot_level, newArea['name'], newArea['level']))
+            return
+
+    last_assigned_spot_level = newArea.get('level')
     log('%s: Changing training area to [%s] Spot Level %d' % (Plugin, newArea['name'], newArea['level']))
     start_area_change(newArea)
 
@@ -1397,9 +1838,11 @@ def start_area_change(newArea):
     global pending_area
     global area_change_stage
     global area_change_death_remaining
+    global last_assigned_spot_level
 
     area_change_pending = True
     pending_area = newArea
+    last_assigned_spot_level = newArea.get('level')
     area_change_stage = 1
     area_change_death_remaining = None
 
@@ -1507,53 +1950,103 @@ def check_party():
 # ============================================================
 # Save & Load Configuration File
 # ============================================================
-def _sanitize_spot(s):
-    if not isinstance(s, dict):
-        return None
+def _read_character_file(file_path):
+    if not file_path or not os.path.exists(file_path):
+        return None, None
     try:
-        race = str(s.get('race', 'All')).strip()
-        if race not in ('Chinese', 'Europe', 'All'):
-            race = 'All'
-        level = max(1, min(255, int(s.get('level', 1))))
-        name = str(s.get('name', 'Unnamed')).strip() or 'Unnamed'
-        r = int(s.get('r', 0))
-        x = int(s.get('x', 0))
-        y = int(s.get('y', 0))
-        z = int(s.get('z', 0))
-        radius = max(0, min(255, int(s.get('radius', 50))))
-        return {
-            'race': race,
-            'level': level,
-            'name': name,
-            'r': r,
-            'x': x,
-            'y': y,
-            'z': z,
-            'radius': radius
-        }
-    except Exception:
-        return None
-
-def _merge_external_config():
-    global config_last_mtime
-    global spots_by_section
-    global character_settings
-    if not os.path.exists(CONFIG_FILE):
-        return
-    try:
-        current_mtime = os.path.getmtime(CONFIG_FILE)
-    except Exception:
-        return
-    if config_last_mtime is not None and current_mtime <= config_last_mtime:
-        return
-
-    try:
-        with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+        with open(file_path, 'r', encoding='utf-8') as f:
             lines = f.readlines()
         section = ''
-        character = None
-        new_chars = {}
-        loaded_hometown = {}
+        char_name = None
+        c_set = get_default_character_settings()
+        rules = _hometown_copy_defaults()
+        has_rules = False
+
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line or line.startswith('#'):
+                continue
+            if line.startswith('[') and line.endswith(']'):
+                section = line[1:-1].strip()
+                if section not in ('Settings', 'Spots', 'XControl') and not section.startswith('Spots_'):
+                    char_name = section
+                continue
+
+            if '=' in line:
+                k, v = line.split('=', 1)
+                k = k.strip()
+                v = v.strip()
+                if k == 'enabled': c_set['enabled'] = (v == '1')
+                elif k == 'spot_mode': c_set['spot_mode'] = v.lower()
+                elif k == 'last_server_db': c_set['last_server_db'] = v
+                elif k == 'hometown_enabled': c_set['hometown_enabled'] = (v == '1')
+                elif k == 'buy_items_enabled': c_set['buy_items_enabled'] = (v == '1')
+                elif k == 'buy_keep_town_gold_enabled': c_set['buy_keep_town_gold_enabled'] = (v == '1')
+                elif k == 'buy_gold_threshold':
+                    try: c_set['buy_gold_threshold'] = max(0, int(v))
+                    except Exception: c_set['buy_gold_threshold'] = 0
+                elif k == 'bought_items':
+                    c_set['bought_items'] = [item.strip() for item in v.split(',') if item.strip()]
+                elif k == 'solo': c_set['solo'] = (v == '1')
+                elif k == 'random_area': c_set['random_area'] = (v == '1')
+                elif k == 'dont_change_back_to_lower_spots': c_set['dont_change_back_to_lower_spots'] = (v == '1')
+                elif k == 'members':
+                    try: c_set['members'] = max(1, min(8, int(v)))
+                    except Exception: c_set['members'] = 8
+                elif k == 'levelOffset':
+                    try: c_set['levelOffset'] = max(-255, min(255, int(v)))
+                    except Exception: c_set['levelOffset'] = 0
+                elif k == 'xcontrol_enabled': c_set['xcontrol_enabled'] = (v == '1')
+                elif k == 'xcontrol_stop': c_set['xcontrol_stop_command'] = v
+                elif k == 'xcontrol_stopDelayMs': c_set['xcontrol_stop_delay_ms'] = clamp_delay(v)
+                elif k == 'xcontrol_setpos': c_set['xcontrol_setpos_command'] = v
+                elif k == 'xcontrol_setrange': c_set['xcontrol_setrange_command'] = v
+                elif k == 'xcontrol_startDelayMs': c_set['xcontrol_start_delay_ms'] = clamp_delay(v)
+                elif k == 'xcontrol_start': c_set['xcontrol_start_command'] = v
+            elif '|' in line:
+                parts = line.split('|')
+                if len(parts) >= 4:
+                    try:
+                        idx = int(parts[0])
+                        if 0 <= idx < len(HOMETOWN_DEFAULTS):
+                            rules[idx]['enabled'] = (parts[1] == '1')
+                            rules[idx]['race'] = parts[2] if parts[2] in _hometown_race_options() else HOMETOWN_DEFAULTS[idx]['race']
+                            rules[idx]['level'] = max(0, min(255, int(parts[3])))
+                            if len(parts) >= 5 and rules[idx].get('custom_town') and parts[4] in _hometown_town_options():
+                                rules[idx]['town'] = parts[4]
+                                town_base = next((r for r in HOMETOWN_DEFAULTS if not r.get('custom_town') and r['town'] == parts[4]), HOMETOWN_DEFAULTS[0])
+                                rules[idx]['teleport'] = tuple(town_base['teleport'])
+                                rules[idx]['spawn'] = tuple(town_base['spawn'])
+                            has_rules = True
+                    except Exception:
+                        pass
+
+        if has_rules:
+            c_set['hometown_rules'] = rules
+
+        if not char_name:
+            char_name = os.path.splitext(os.path.basename(file_path))[0]
+
+        return char_name, c_set
+    except Exception as ex:
+        log('%s: Error reading character file [%s]: %s' % (Plugin, file_path, ex))
+        return None, None
+
+def _read_spots_file():
+    global spots_by_section
+    global use_monstername_as_name
+    global use_mob_level
+
+    if not os.path.exists(SPOTS_FILE):
+        return
+
+    try:
+        with open(SPOTS_FILE, 'r', encoding='utf-8') as f:
+            lines = f.readlines()
+
+        new_spots_by_sec = {'Spots': []}
+        section = ''
+
         for raw_line in lines:
             line = raw_line.strip()
             if not line or line.startswith('#'):
@@ -1561,17 +2054,21 @@ def _merge_external_config():
             if line.startswith('[') and line.endswith(']'):
                 section = line[1:-1].strip()
                 if section == 'Spots' or section.startswith('Spots_'):
-                    character = None
-                elif section.startswith('Character:'):
-                    character = section[len('Character:'):].strip()
-                    if character != current_character and character not in new_chars:
-                        new_chars[character] = get_default_character_settings()
-                elif section not in ('Settings', 'XControl') and not section.startswith('Hometown:'):
-                    character = section
-                    if character != current_character and character not in new_chars:
-                        new_chars[character] = get_default_character_settings()
-                else:
-                    character = None
+                    new_spots_by_sec.setdefault(section, [])
+                continue
+
+            if section == 'Settings' and '=' in line:
+                k, v = line.split('=', 1)
+                k = k.strip()
+                v = v.strip()
+                if k == 'use_monstername_as_name':
+                    use_monstername_as_name = (v == '1')
+                    if 'checkMonsterName' in globals() and 'tab1' in globals():
+                        QtBind.setChecked(tab1, checkMonsterName, use_monstername_as_name)
+                elif k == 'use_mob_level':
+                    use_mob_level = (v == '1')
+                    if 'checkMobLevel' in globals() and 'tab1' in globals():
+                        QtBind.setChecked(tab1, checkMobLevel, use_mob_level)
                 continue
 
             if section == 'Spots' or section.startswith('Spots_'):
@@ -1582,7 +2079,7 @@ def _merge_external_config():
                         if race in ['Europe', 'Chinese', 'All']:
                             level = max(1, min(255, int(parts[1])))
                             name = parts[2] if parts[2] else 'Unnamed'
-                            parsed_spot = {
+                            spot_item = {
                                 'race': race,
                                 'level': level,
                                 'name': name,
@@ -1592,88 +2089,106 @@ def _merge_external_config():
                                 'z': int(parts[6]),
                                 'radius': max(0, min(255, int(parts[7])))
                             }
-                            sec_list = spots_by_section.setdefault(section, [])
-                            if not any(s['r'] == parsed_spot['r'] and s['x'] == parsed_spot['x'] and s['y'] == parsed_spot['y'] and s['z'] == parsed_spot['z'] for s in sec_list):
-                                sec_list.append(parsed_spot)
+                            new_spots_by_sec.setdefault(section, []).append(spot_item)
                     except Exception:
                         pass
-                continue
 
-            if character and character in new_chars:
-                c_set = new_chars[character]
-                if '=' in line:
-                    k, v = line.split('=', 1)
-                    k = k.strip()
-                    v = v.strip()
-                    if k == 'enabled': c_set['enabled'] = (v == '1')
-                    elif k == 'spot_mode': c_set['spot_mode'] = v.lower()
-                    elif k == 'last_server_db': c_set['last_server_db'] = v
-                    elif k == 'hometown_enabled': c_set['hometown_enabled'] = (v == '1')
-                    elif k == 'buy_items_enabled': c_set['buy_items_enabled'] = (v == '1')
-                    elif k == 'buy_keep_town_gold_enabled': c_set['buy_keep_town_gold_enabled'] = (v == '1')
-                    elif k == 'buy_gold_threshold':
-                        try: c_set['buy_gold_threshold'] = max(0, int(v))
-                        except Exception: c_set['buy_gold_threshold'] = 0
-                    elif k == 'bought_items':
-                        c_set['bought_items'] = [item.strip() for item in v.split(',') if item.strip()]
-                    elif k == 'solo': c_set['solo'] = (v == '1')
-                    elif k == 'members':
-                        try: c_set['members'] = max(1, min(8, int(v)))
-                        except Exception: c_set['members'] = 8
-                    elif k == 'levelOffset':
-                        try: c_set['levelOffset'] = max(-255, min(255, int(v)))
-                        except Exception: c_set['levelOffset'] = 0
-                    elif k == 'xcontrol_enabled': c_set['xcontrol_enabled'] = (v == '1')
-                    elif k == 'xcontrol_stop': c_set['xcontrol_stop_command'] = v
-                    elif k == 'xcontrol_stopDelayMs': c_set['xcontrol_stop_delay_ms'] = clamp_delay(v)
-                    elif k == 'xcontrol_setpos': c_set['xcontrol_setpos_command'] = v
-                    elif k == 'xcontrol_setrange': c_set['xcontrol_setrange_command'] = v
-                    elif k == 'xcontrol_startDelayMs': c_set['xcontrol_start_delay_ms'] = clamp_delay(v)
-                    elif k == 'xcontrol_start': c_set['xcontrol_start_command'] = v
-                elif '|' in line:
-                    parts = line.split('|')
-                    if len(parts) >= 4:
-                        rules = loaded_hometown.setdefault(character, _hometown_copy_defaults())
-                        try:
-                            idx = int(parts[0])
-                            if 0 <= idx < len(HOMETOWN_DEFAULTS):
-                                rules[idx]['enabled'] = (parts[1] == '1')
-                                rules[idx]['race'] = parts[2] if parts[2] in _hometown_race_options() else HOMETOWN_DEFAULTS[idx]['race']
-                                rules[idx]['level'] = max(0, min(255, int(parts[3])))
-                                if len(parts) >= 5 and rules[idx].get('custom_town') and parts[4] in _hometown_town_options():
-                                    rules[idx]['town'] = parts[4]
-                                    town_base = next((r for r in HOMETOWN_DEFAULTS if not r.get('custom_town') and r['town'] == parts[4]), HOMETOWN_DEFAULTS[0])
-                                    rules[idx]['teleport'] = tuple(town_base['teleport'])
-                                    rules[idx]['spawn'] = tuple(town_base['spawn'])
-                        except Exception:
-                            pass
+        for s_list in new_spots_by_sec.values():
+            s_list.sort(key=lambda s: (s['level'], s['race']))
 
-        for c_name, r_list in loaded_hometown.items():
-            if c_name in new_chars:
-                new_chars[c_name]['hometown_rules'] = r_list
+        spots_by_section = new_spots_by_sec
+        update_active_spots()
+    except Exception as ex:
+        log('%s: Error reading spots file: %s' % (Plugin, ex))
 
-        for c_name, c_data in new_chars.items():
-            if c_name != current_character:
-                character_settings[c_name] = c_data
+def save_character_file(character=None):
+    if not character:
+        character = current_character
+    if not character:
+        return
+    file_path = get_character_config_path(character)
+    if not file_path:
+        return
 
-        config_last_mtime = current_mtime
-    except Exception:
-        pass
+    settings = character_settings.get(character)
+    if not isinstance(settings, dict):
+        settings = get_default_character_settings()
+        character_settings[character] = settings
 
-def save_config():
-    global config_last_mtime
     try:
-        if current_character:
-            read_xcontrol_tab1()
-            save_character_settings()
+        if not os.path.exists(CONFIG_DIR):
+            os.makedirs(CONFIG_DIR)
 
-        directory = os.path.dirname(CONFIG_FILE)
-        if directory and not os.path.exists(directory):
-            os.makedirs(directory)
+        temp_file = '%s.%d.tmp' % (file_path, os.getpid())
+        for attempt in range(10):
+            try:
+                with open(temp_file, 'w', encoding='utf-8') as f:
+                    f.write('[%s]\n' % character)
+                    f.write('enabled=%d\n' % (1 if settings.get('enabled') else 0))
+                    f.write('spot_mode=%s\n' % str(settings.get('spot_mode', 'global')))
+                    if settings.get('last_server_db'):
+                        f.write('last_server_db=%s\n' % str(settings['last_server_db']))
+                    f.write('hometown_enabled=%d\n' % (1 if settings.get('hometown_enabled', True) else 0))
+                    f.write('buy_items_enabled=%d\n' % (1 if settings.get('buy_items_enabled', False) else 0))
+                    f.write('buy_keep_town_gold_enabled=%d\n' % (1 if settings.get('buy_keep_town_gold_enabled', False) else 0))
+                    try:
+                        threshold = max(0, int(settings.get('buy_gold_threshold', 0)))
+                    except Exception:
+                        threshold = 0
+                    f.write('buy_gold_threshold=%d\n' % threshold)
+                    bought_names = []
+                    for item_name in settings.get('bought_items', []):
+                        item_name = str(item_name or '').strip()
+                        if item_name and not item_name.isdigit() and item_name not in bought_names:
+                            bought_names.append(item_name)
+                    f.write('bought_items=%s\n' % ','.join(bought_names))
+                    f.write('solo=%d\n' % (1 if settings.get('solo') else 0))
+                    f.write('random_area=%d\n' % (1 if settings.get('random_area') else 0))
+                    f.write('dont_change_back_to_lower_spots=%d\n' % (1 if settings.get('dont_change_back_to_lower_spots') else 0))
+                    f.write('members=%d\n' % settings.get('members', 8))
+                    f.write('levelOffset=%d\n' % settings.get('levelOffset', 0))
+                    f.write('xcontrol_enabled=%d\n' % (1 if settings.get('xcontrol_enabled', False) else 0))
+                    f.write('xcontrol_stop=%s\n' % str(settings.get('xcontrol_stop_command', 'STOP')).replace('\n', ' '))
+                    f.write('xcontrol_stopDelayMs=%d\n' % clamp_delay(settings.get('xcontrol_stop_delay_ms', 500)))
+                    f.write('xcontrol_setpos=%s\n' % str(settings.get('xcontrol_setpos_command', 'SETPOS x% y% r% z%')).replace('\n', ' '))
+                    f.write('xcontrol_setrange=%s\n' % str(settings.get('xcontrol_setrange_command', 'SETRADIUS %Range')).replace('\n', ' '))
+                    f.write('xcontrol_startDelayMs=%d\n' % clamp_delay(settings.get('xcontrol_start_delay_ms', 500)))
+                    f.write('xcontrol_start=%s\n' % str(settings.get('xcontrol_start_command', 'START')).replace('\n', ' '))
 
-        _merge_external_config()
+                    rules = settings.get('hometown_rules')
+                    if not isinstance(rules, list) or len(rules) != len(HOMETOWN_DEFAULTS):
+                        rules = _hometown_character_defaults()['hometown_rules']
+                        settings['hometown_rules'] = rules
+                    for idx, rule in enumerate(rules):
+                        if not isinstance(rule, dict):
+                            rule = HOMETOWN_DEFAULTS[idx]
+                        enabled_value = 1 if bool(rule.get('enabled', False)) else 0
+                        race_value = str(rule.get('race', HOMETOWN_DEFAULTS[idx]['race']))
+                        if race_value not in ('Chinese', 'Europe', 'All'):
+                            race_value = HOMETOWN_DEFAULTS[idx]['race']
+                        level_value = max(0, min(255, int(rule.get('level', HOMETOWN_DEFAULTS[idx]['level']))))
+                        town_value = str(rule.get('town', HOMETOWN_DEFAULTS[idx]['town'])).replace('|', ' ')
+                        f.write('%d|%d|%s|%d|%s\n' % (idx, enabled_value, race_value, level_value, town_value))
 
-        temp_file = '%s.%d.tmp' % (CONFIG_FILE, os.getpid())
+                os.replace(temp_file, file_path)
+                break
+            except (IOError, OSError):
+                time.sleep(0.02 + random.uniform(0.01, 0.05))
+        else:
+            try:
+                if os.path.exists(temp_file):
+                    os.remove(temp_file)
+            except Exception:
+                pass
+    except Exception as ex:
+        log('%s: Error saving character configuration [%s]: %s' % (Plugin, character, ex))
+
+def save_spots_file():
+    try:
+        if not os.path.exists(CONFIG_DIR):
+            os.makedirs(CONFIG_DIR)
+
+        temp_file = '%s.%d.tmp' % (SPOTS_FILE, os.getpid())
         for attempt in range(10):
             try:
                 with open(temp_file, 'w', encoding='utf-8') as f:
@@ -1681,57 +2196,6 @@ def save_config():
                     f.write('use_monstername_as_name=%d\n' % (1 if use_monstername_as_name else 0))
                     f.write('use_mob_level=%d\n' % (1 if use_mob_level else 0))
                     f.write('\n')
-
-                    for character in sorted(list(character_settings)):
-                        settings = character_settings[character]
-                        if not isinstance(settings, dict):
-                            settings = get_default_character_settings()
-                            character_settings[character] = settings
-                        f.write('[%s]\n' % character)
-                        f.write('enabled=%d\n' % (1 if settings.get('enabled') else 0))
-                        f.write('spot_mode=%s\n' % str(settings.get('spot_mode', 'global')))
-                        if settings.get('last_server_db'):
-                            f.write('last_server_db=%s\n' % str(settings['last_server_db']))
-                        f.write('hometown_enabled=%d\n' % (1 if settings.get('hometown_enabled', True) else 0))
-                        f.write('buy_items_enabled=%d\n' % (1 if settings.get('buy_items_enabled', False) else 0))
-                        f.write('buy_keep_town_gold_enabled=%d\n' % (1 if settings.get('buy_keep_town_gold_enabled', False) else 0))
-                        try:
-                            threshold = max(0, int(settings.get('buy_gold_threshold', 0)))
-                        except Exception:
-                            threshold = 0
-                        f.write('buy_gold_threshold=%d\n' % threshold)
-                        bought_names = []
-                        for item_name in settings.get('bought_items', []):
-                            item_name = str(item_name or '').strip()
-                            if item_name and not item_name.isdigit() and item_name not in bought_names:
-                                bought_names.append(item_name)
-                        f.write('bought_items=%s\n' % ','.join(bought_names))
-                        f.write('solo=%d\n' % (1 if settings.get('solo') else 0))
-                        f.write('members=%d\n' % settings.get('members', 8))
-                        f.write('levelOffset=%d\n' % settings.get('levelOffset', 0))
-                        f.write('xcontrol_enabled=%d\n' % (1 if settings.get('xcontrol_enabled', False) else 0))
-                        f.write('xcontrol_stop=%s\n' % str(settings.get('xcontrol_stop_command', 'STOP')).replace('\n', ' '))
-                        f.write('xcontrol_stopDelayMs=%d\n' % clamp_delay(settings.get('xcontrol_stop_delay_ms', 500)))
-                        f.write('xcontrol_setpos=%s\n' % str(settings.get('xcontrol_setpos_command', 'SETPOS x% y% r% z%')).replace('\n', ' '))
-                        f.write('xcontrol_setrange=%s\n' % str(settings.get('xcontrol_setrange_command', 'SETRADIUS %Range')).replace('\n', ' '))
-                        f.write('xcontrol_startDelayMs=%d\n' % clamp_delay(settings.get('xcontrol_start_delay_ms', 500)))
-                        f.write('xcontrol_start=%s\n' % str(settings.get('xcontrol_start_command', 'START')).replace('\n', ' '))
-
-                        rules = settings.get('hometown_rules')
-                        if not isinstance(rules, list) or len(rules) != len(HOMETOWN_DEFAULTS):
-                            rules = _hometown_character_defaults()['hometown_rules']
-                            settings['hometown_rules'] = rules
-                        for idx, rule in enumerate(rules):
-                            if not isinstance(rule, dict):
-                                rule = HOMETOWN_DEFAULTS[idx]
-                            enabled_value = 1 if bool(rule.get('enabled', False)) else 0
-                            race_value = str(rule.get('race', HOMETOWN_DEFAULTS[idx]['race']))
-                            if race_value not in ('Chinese', 'Europe', 'All'):
-                                race_value = HOMETOWN_DEFAULTS[idx]['race']
-                            level_value = max(0, min(255, int(rule.get('level', HOMETOWN_DEFAULTS[idx]['level']))))
-                            town_value = str(rule.get('town', HOMETOWN_DEFAULTS[idx]['town'])).replace('|', ' ')
-                            f.write('%d|%d|%s|%d|%s\n' % (idx, enabled_value, race_value, level_value, town_value))
-                        f.write('\n')
 
                     # Write [Spots]
                     f.write('[Spots]\n')
@@ -1756,11 +2220,7 @@ def save_config():
                                 (spot['race'], spot['level'], safe_name, spot['r'], spot['x'], spot['y'], spot['z'], spot['radius']))
                         f.write('\n')
 
-                os.replace(temp_file, CONFIG_FILE)
-                try:
-                    config_last_mtime = os.path.getmtime(CONFIG_FILE)
-                except Exception:
-                    pass
+                os.replace(temp_file, SPOTS_FILE)
                 break
             except (IOError, OSError):
                 time.sleep(0.02 + random.uniform(0.01, 0.05))
@@ -1771,50 +2231,81 @@ def save_config():
             except Exception:
                 pass
     except Exception as ex:
+        log('%s: Error saving spots file: %s' % (Plugin, ex))
+
+def save_config(save_spots=False):
+    try:
+        if current_character:
+            read_xcontrol_tab1()
+            save_character_settings()
+            save_character_file(current_character)
+        if save_spots:
+            save_spots_file()
+    except Exception as ex:
         log('%s: Error saving configuration: %s' % (Plugin, ex))
 
-def load_config():
-    global spots
+def _migrate_legacy_config():
     global spots_by_section
-    global character_settings
     global use_monstername_as_name
     global use_mob_level
-    global config_last_mtime
+    if not os.path.exists(CONFIG_DIR):
+        try:
+            os.makedirs(CONFIG_DIR)
+        except Exception:
+            pass
 
-    spots = []
-    spots_by_section = {'Spots': []}
-    character_settings = {}
-    use_monstername_as_name = False
-    use_mob_level = False
-    QtBind.setChecked(tab1, checkMonsterName, False)
-    QtBind.setChecked(tab1, checkMobLevel, False)
+    if not os.path.exists(OLD_CONFIG_FILE):
+        try:
+            plugin_dir = os.path.dirname(OLD_CONFIG_FILE)
+            for f in os.listdir(plugin_dir):
+                if f.startswith(os.path.basename(OLD_CONFIG_FILE) + '.migrating'):
+                    full_p = os.path.join(plugin_dir, f)
+                    if time.time() - os.path.getmtime(full_p) > 60:
+                        try: os.remove(full_p)
+                        except Exception: pass
+        except Exception:
+            pass
+        return
 
-    loaded_hometown = {}
-
-    if not os.path.exists(CONFIG_FILE):
-        save_config()
-        refresh_spot_list()
+    my_migrating_file = OLD_CONFIG_FILE + ('.migrating.%d' % os.getpid())
+    try:
+        os.replace(OLD_CONFIG_FILE, my_migrating_file)
+    except Exception:
+        time.sleep(0.3)
         return
 
     try:
-        with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+        log('%s: Found legacy config %s. Migrating to %s/ ...' %
+            (Plugin, os.path.basename(OLD_CONFIG_FILE), os.path.basename(CONFIG_DIR)))
+
+        with open(my_migrating_file, 'r', encoding='utf-8') as f:
             lines = f.readlines()
+
+        migrated_settings = {}
+        migrated_chars = {}
+        migrated_hometown = {}
+        migrated_spots = {'Spots': []}
+
         section = ''
         character = None
+
         for raw_line in lines:
             line = raw_line.strip()
             if not line or line.startswith('#'):
                 continue
             if line.startswith('[') and line.endswith(']'):
                 section = line[1:-1].strip()
-                if section.startswith('Character:'):
+                if section == 'Spots' or section.startswith('Spots_'):
+                    character = None
+                    migrated_spots.setdefault(section, [])
+                elif section.startswith('Character:'):
                     character = section[len('Character:'):].strip()
-                    if character not in character_settings:
-                        character_settings[character] = get_default_character_settings()
-                elif section not in ('Settings', 'Spots', 'XControl') and not section.startswith('Spots_') and not section.startswith('Hometown:'):
+                    if character not in migrated_chars:
+                        migrated_chars[character] = get_default_character_settings()
+                elif section not in ('Settings', 'XControl') and not section.startswith('Hometown:'):
                     character = section
-                    if character not in character_settings:
-                        character_settings[character] = get_default_character_settings()
+                    if character not in migrated_chars:
+                        migrated_chars[character] = get_default_character_settings()
                 else:
                     character = None
                 continue
@@ -1823,62 +2314,7 @@ def load_config():
                 k, v = line.split('=', 1)
                 k = k.strip()
                 v = v.strip()
-                if k == 'use_monstername_as_name':
-                    use_monstername_as_name = (v == '1')
-                    QtBind.setChecked(tab1, checkMonsterName, use_monstername_as_name)
-                elif k == 'use_mob_level':
-                    use_mob_level = (v == '1')
-                    QtBind.setChecked(tab1, checkMobLevel, use_mob_level)
-                continue
-
-            if character and character in character_settings:
-                c_set = character_settings[character]
-                if '=' in line:
-                    k, v = line.split('=', 1)
-                    k = k.strip()
-                    v = v.strip()
-                    if k == 'enabled': c_set['enabled'] = (v == '1')
-                    elif k == 'spot_mode': c_set['spot_mode'] = v.lower()
-                    elif k == 'last_server_db': c_set['last_server_db'] = v
-                    elif k == 'hometown_enabled': c_set['hometown_enabled'] = (v == '1')
-                    elif k == 'buy_items_enabled': c_set['buy_items_enabled'] = (v == '1')
-                    elif k == 'buy_keep_town_gold_enabled': c_set['buy_keep_town_gold_enabled'] = (v == '1')
-                    elif k == 'buy_gold_threshold':
-                        try: c_set['buy_gold_threshold'] = max(0, int(v))
-                        except Exception: c_set['buy_gold_threshold'] = 0
-                    elif k == 'bought_items':
-                        c_set['bought_items'] = [item.strip() for item in v.split(',') if item.strip()]
-                    elif k == 'solo': c_set['solo'] = (v == '1')
-                    elif k == 'members':
-                        try: c_set['members'] = max(1, min(8, int(v)))
-                        except Exception: c_set['members'] = 8
-                    elif k == 'levelOffset':
-                        try: c_set['levelOffset'] = max(-255, min(255, int(v)))
-                        except Exception: c_set['levelOffset'] = 0
-                    elif k == 'xcontrol_enabled': c_set['xcontrol_enabled'] = (v == '1')
-                    elif k == 'xcontrol_stop': c_set['xcontrol_stop_command'] = v
-                    elif k == 'xcontrol_stopDelayMs': c_set['xcontrol_stop_delay_ms'] = clamp_delay(v)
-                    elif k == 'xcontrol_setpos': c_set['xcontrol_setpos_command'] = v
-                    elif k == 'xcontrol_setrange': c_set['xcontrol_setrange_command'] = v
-                    elif k == 'xcontrol_startDelayMs': c_set['xcontrol_start_delay_ms'] = clamp_delay(v)
-                    elif k == 'xcontrol_start': c_set['xcontrol_start_command'] = v
-                elif '|' in line:
-                    parts = line.split('|')
-                    if len(parts) >= 4:
-                        rules = loaded_hometown.setdefault(character, _hometown_copy_defaults())
-                        try:
-                            idx = int(parts[0])
-                            if 0 <= idx < len(HOMETOWN_DEFAULTS):
-                                rules[idx]['enabled'] = (parts[1] == '1')
-                                rules[idx]['race'] = parts[2] if parts[2] in _hometown_race_options() else HOMETOWN_DEFAULTS[idx]['race']
-                                rules[idx]['level'] = max(0, min(255, int(parts[3])))
-                                if len(parts) >= 5 and rules[idx].get('custom_town') and parts[4] in _hometown_town_options():
-                                    rules[idx]['town'] = parts[4]
-                                    town_base = next((r for r in HOMETOWN_DEFAULTS if not r.get('custom_town') and r['town'] == parts[4]), HOMETOWN_DEFAULTS[0])
-                                    rules[idx]['teleport'] = tuple(town_base['teleport'])
-                                    rules[idx]['spawn'] = tuple(town_base['spawn'])
-                        except Exception:
-                            pass
+                migrated_settings[k] = v
                 continue
 
             if section == 'Spots' or section.startswith('Spots_'):
@@ -1899,28 +2335,145 @@ def load_config():
                                 'z': int(parts[6]),
                                 'radius': max(0, min(255, int(parts[7])))
                             }
-                            spots_by_section.setdefault(section, []).append(spot_item)
+                            migrated_spots.setdefault(section, []).append(spot_item)
                     except Exception:
                         pass
+                continue
 
-        for c_name, r_list in loaded_hometown.items():
-            if c_name in character_settings:
-                character_settings[c_name]['hometown_rules'] = r_list
+            if character and character in migrated_chars:
+                c_set = migrated_chars[character]
+                if '=' in line:
+                    k, v = line.split('=', 1)
+                    k = k.strip()
+                    v = v.strip()
+                    if k == 'enabled': c_set['enabled'] = (v == '1')
+                    elif k == 'spot_mode': c_set['spot_mode'] = v.lower()
+                    elif k == 'last_server_db': c_set['last_server_db'] = v
+                    elif k == 'hometown_enabled': c_set['hometown_enabled'] = (v == '1')
+                    elif k == 'buy_items_enabled': c_set['buy_items_enabled'] = (v == '1')
+                    elif k == 'buy_keep_town_gold_enabled': c_set['buy_keep_town_gold_enabled'] = (v == '1')
+                    elif k == 'buy_gold_threshold':
+                        try: c_set['buy_gold_threshold'] = max(0, int(v))
+                        except Exception: c_set['buy_gold_threshold'] = 0
+                    elif k == 'bought_items':
+                        c_set['bought_items'] = [item.strip() for item in v.split(',') if item.strip()]
+                    elif k == 'solo': c_set['solo'] = (v == '1')
+                    elif k == 'random_area': c_set['random_area'] = (v == '1')
+                    elif k == 'dont_change_back_to_lower_spots': c_set['dont_change_back_to_lower_spots'] = (v == '1')
+                    elif k == 'members':
+                        try: c_set['members'] = max(1, min(8, int(v)))
+                        except Exception: c_set['members'] = 8
+                    elif k == 'levelOffset':
+                        try: c_set['levelOffset'] = max(-255, min(255, int(v)))
+                        except Exception: c_set['levelOffset'] = 0
+                    elif k == 'xcontrol_enabled': c_set['xcontrol_enabled'] = (v == '1')
+                    elif k == 'xcontrol_stop': c_set['xcontrol_stop_command'] = v
+                    elif k == 'xcontrol_stopDelayMs': c_set['xcontrol_stop_delay_ms'] = clamp_delay(v)
+                    elif k == 'xcontrol_setpos': c_set['xcontrol_setpos_command'] = v
+                    elif k == 'xcontrol_setrange': c_set['xcontrol_setrange_command'] = v
+                    elif k == 'xcontrol_startDelayMs': c_set['xcontrol_start_delay_ms'] = clamp_delay(v)
+                    elif k == 'xcontrol_start': c_set['xcontrol_start_command'] = v
+                elif '|' in line:
+                    parts = line.split('|')
+                    if len(parts) >= 4:
+                        rules = migrated_hometown.setdefault(character, _hometown_copy_defaults())
+                        try:
+                            idx = int(parts[0])
+                            if 0 <= idx < len(HOMETOWN_DEFAULTS):
+                                rules[idx]['enabled'] = (parts[1] == '1')
+                                rules[idx]['race'] = parts[2] if parts[2] in _hometown_race_options() else HOMETOWN_DEFAULTS[idx]['race']
+                                rules[idx]['level'] = max(0, min(255, int(parts[3])))
+                                if len(parts) >= 5 and rules[idx].get('custom_town') and parts[4] in _hometown_town_options():
+                                    rules[idx]['town'] = parts[4]
+                                    town_base = next((r for r in HOMETOWN_DEFAULTS if not r.get('custom_town') and r['town'] == parts[4]), HOMETOWN_DEFAULTS[0])
+                                    rules[idx]['teleport'] = tuple(town_base['teleport'])
+                                    rules[idx]['spawn'] = tuple(town_base['spawn'])
+                        except Exception:
+                            pass
 
-        for s_list in spots_by_section.values():
-            s_list.sort(key=lambda s: (s['level'], s['race']))
+        for c_name, r_list in migrated_hometown.items():
+            if c_name in migrated_chars:
+                migrated_chars[c_name]['hometown_rules'] = r_list
+
+        if os.path.exists(SPOTS_FILE):
+            try:
+                _read_spots_file()
+                for sec, s_list in migrated_spots.items():
+                    target_list = spots_by_section.setdefault(sec, [])
+                    for sp in s_list:
+                        if not any(s['r'] == sp['r'] and s['x'] == sp['x'] and s['y'] == sp['y'] and s['level'] == sp['level'] for s in target_list):
+                            target_list.append(sp)
+                save_spots_file()
+            except Exception:
+                pass
+        else:
+            if 'use_monstername_as_name' in migrated_settings:
+                use_monstername_as_name = (migrated_settings['use_monstername_as_name'] == '1')
+            if 'use_mob_level' in migrated_settings:
+                use_mob_level = (migrated_settings['use_mob_level'] == '1')
+            spots_by_section = migrated_spots
+            save_spots_file()
+
+        for c_name, c_data in migrated_chars.items():
+            character_settings[c_name] = c_data
+            save_character_file(c_name)
 
         try:
-            config_last_mtime = os.path.getmtime(CONFIG_FILE)
+            os.remove(my_migrating_file)
         except Exception:
-            config_last_mtime = None
+            pass
 
-        update_active_spots()
-        total_spots_count = sum(len(s) for s in spots_by_section.values())
-        log('%s: Loaded %d spots across %d sections and %d character settings.' %
-            (Plugin, total_spots_count, len(spots_by_section), len(character_settings)))
+        log('%s: Migration complete! Saved %d character files and %d spot sections in %s/' %
+            (Plugin, len(migrated_chars), len(migrated_spots), os.path.basename(CONFIG_DIR)))
     except Exception as ex:
-        log('%s: Error loading configuration: %s' % (Plugin, ex))
+        log('%s: Error during legacy config migration: %s' % (Plugin, ex))
+
+def load_config():
+    global spots
+    global spots_by_section
+    global character_settings
+    global use_monstername_as_name
+    global use_mob_level
+
+    spots = []
+    spots_by_section = {'Spots': []}
+    character_settings = {}
+    use_monstername_as_name = False
+    use_mob_level = False
+    if 'checkMonsterName' in globals() and 'tab1' in globals():
+        QtBind.setChecked(tab1, checkMonsterName, False)
+    if 'checkMobLevel' in globals() and 'tab1' in globals():
+        QtBind.setChecked(tab1, checkMobLevel, False)
+
+    if not os.path.exists(CONFIG_DIR):
+        try:
+            os.makedirs(CONFIG_DIR)
+        except Exception:
+            pass
+
+    _migrate_legacy_config()
+
+    if os.path.exists(SPOTS_FILE):
+        _read_spots_file()
+    else:
+        save_spots_file()
+        update_active_spots()
+
+    try:
+        if os.path.exists(CONFIG_DIR):
+            for fname in os.listdir(CONFIG_DIR):
+                if fname.lower().endswith('.txt') and fname.lower() != 'spots.txt':
+                    fpath = os.path.join(CONFIG_DIR, fname)
+                    c_name, c_set = _read_character_file(fpath)
+                    if c_name and c_set:
+                        character_settings[c_name] = c_set
+    except Exception as ex:
+        log('%s: Error reading character configs: %s' % (Plugin, ex))
+
+    total_spots_count = sum(len(s) for s in spots_by_section.values())
+    log('%s: Loaded %d spots across %d sections and %d character settings.' %
+        (Plugin, total_spots_count, len(spots_by_section), len(character_settings)))
+    refresh_spot_list()
 
 # ============================================================
 # Auto Hometown & Auto Buy GUI (Tab 2)
@@ -1934,6 +2487,7 @@ QtBind.createLabel(tab2, '<b>Enable Buy Newly Available NPC Items</b>', 25, 5)
 
 buy_keep_town_gold_check = QtBind.createCheckBox(tab2, 'buy_keep_town_gold_clicked', '', 0, 20)
 QtBind.createLabel(tab2, 'Keep enough Gold for Town Loop Items', 25, 25)
+btn_clear_bought_log = QtBind.createButton(tab2, 'btn_clear_bought_log_clicked', 'Clear bought item log', 260, 18)
 
 QtBind.createLabel(tab2, '*Must have at least 2 "Return Scrolls" set in (Town > Buy)', 5, 73)
 QtBind.createLabel(tab2, '*Must enable "Equip better items" in (Training Area > Options)', 5, 90)
@@ -1996,9 +2550,57 @@ def buy_items_clicked(checked):
         save_config()
     log('%s: Buy Newly Available NPC Items %s.' % (Plugin, 'enabled' if buy_items_enabled else 'disabled'))
 
+def btn_clear_bought_log_clicked():
+    char_key = get_character_key()
+    cleared_count = 0
+    if char_key and char_key in character_settings:
+        items = character_settings[char_key].get('bought_items', [])
+        cleared_count = len(items)
+        character_settings[char_key]['bought_items'] = []
+    elif current_character and current_character in character_settings:
+        items = character_settings[current_character].get('bought_items', [])
+        cleared_count = len(items)
+        character_settings[current_character]['bought_items'] = []
+
+    save_character_settings()
+    save_config()
+    char_display = char_key or current_character or 'Current Character'
+    log('%s: Cleared bought item log (%d item(s) removed) for [%s].' % (Plugin, cleared_count, char_display))
+
 # ============================================================
 # SP Gap Calculator Logic & Live Stats
 # ============================================================
+BASE_EXP_TABLE = {
+    1: 118, 2: 470, 3: 1058, 4: 1880, 5: 2938,
+    6: 5640, 7: 9048, 8: 13160, 9: 17978, 10: 23500,
+    11: 34898, 12: 47940, 13: 62628, 14: 78960, 15: 96938,
+    16: 127840, 17: 161798, 18: 198810, 19: 238878, 20: 282000,
+    21: 351231, 22: 427755, 23: 512196, 24: 605232, 25: 707587,
+    26: 820046, 27: 943453, 28: 1078717, 29: 1226815, 30: 1388803,
+    31: 1595229, 32: 1818827, 33: 2060796, 34: 2322414, 35: 2605043,
+    36: 2910129, 37: 3239210, 38: 3593924, 39: 3976012, 40: 4387323,
+    41: 4869381, 42: 5382982, 43: 5929882, 44: 6511920, 45: 7131034,
+    46: 7789258, 47: 8488730, 48: 9231697, 49: 10020519, 50: 10857676,
+    51: 11857343, 52: 12913686, 53: 14029449, 54: 15207495, 55: 16450818,
+    56: 17762545, 57: 19145941, 58: 20604414, 59: 22141527, 60: 23760997,
+    61: 25933410, 62: 28214785, 63: 30609702, 64: 39747505, 65: 51493509,
+    66: 55474876, 67: 59648780, 68: 64023195, 69: 68606389, 70: 73406955,
+    71: 79345238, 72: 85573753, 73: 92104572, 74: 98950215, 75: 106123703,
+    76: 113638552, 77: 121508783, 78: 129748946, 79: 138374168, 80: 147400127,
+    81: 158227752, 82: 169572387, 83: 181455292, 84: 193898546, 85: 206925087,
+    86: 220558723, 87: 234824141, 88: 249746989, 89: 265353867, 90: 281672373,
+    91: 369337595, 92: 473538898, 93: 430636533, 94: 688586209, 95: 686078166,
+    96: 630281734, 97: 843249355, 98: 963955058, 99: 1322659532, 100: 1406035568,
+    101: 1507651756, 102: 1614099432, 103: 1725577160, 104: 1842290785, 105: 1964454143,
+    106: 2232028247, 107: 2639178042, 108: 3090465239, 109: 3588823339, 110: 4044607839,
+    111: 6342300802, 112: 7495254648, 113: 8779389668, 114: 10203570829, 115: 12192800339,
+    116: 13948011363, 117: 15870878638, 118: 17972080107, 119: 20262851391, 120: 22755008066,
+    121: 24551657674, 122: 26614561510, 123: 28779142660, 124: 31049644611, 125: 33430476547,
+    126: 35926212174, 127: 38541604951, 128: 41281587057, 129: 44151282294, 130: 47156004475,
+    131: 50301275119, 132: 54073768581, 133: 58027339335, 134: 62169457897, 135: 66507876793,
+    136: 71050649083, 137: 78593877695, 138: 86525755868, 139: 94862812879, 140: 103622218294,
+}
+
 def calc_get_live_stats_clicked():
     try:
         char_data = get_character_data()
@@ -2044,8 +2646,6 @@ def calc_get_live_stats_clicked():
         log('%s: Error in calc_get_live_stats_clicked: %s' % (Plugin, ex))
 
 def calc_sp_clicked():
-    import json
-
     try:
         cur_sp = int(QtBind.text(tab2, calc_cur_sp_edit))
         cur_perc_str = QtBind.text(tab2, calc_cur_perc_edit).replace(',', '.')
@@ -2093,21 +2693,31 @@ def calc_sp_clicked():
         return
 
     sp_needed = 0
+    server_exp_by_lvl = {}
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
         if skills:
             placeholders = ','.join('?' for _ in skills)
             query = f"SELECT SUM(sp) as total_sp FROM skills WHERE sp BETWEEN 0 AND 999999 AND mastery > 0 AND level BETWEEN ? AND ? AND name IN ({placeholders})"
-            params = [start_mastery_lvl, max_lvl] + skills
+            params = [start_mastery_lvl + 1, max_lvl] + skills
             row = conn.execute(query, params).fetchone()
             if row and row['total_sp']:
                 sp_needed += row['total_sp']
 
         query = "SELECT SUM(sp) as total_sp FROM leveldata WHERE level BETWEEN ? AND ?"
-        row = conn.execute(query, (start_mastery_lvl, max_lvl)).fetchone()
+        row = conn.execute(query, (start_mastery_lvl + 1, max_lvl)).fetchone()
         if row and row['total_sp']:
             sp_needed += (row['total_sp'] * mastery_count)
+
+        try:
+            for r in conn.execute("SELECT level, player FROM leveldata WHERE level BETWEEN 1 AND 140"):
+                l_val = int(r['level'])
+                p_val = int(r['player'] or 0)
+                if p_val > 0:
+                    server_exp_by_lvl[l_val] = p_val
+        except Exception:
+            pass
     finally:
         conn.close()
 
@@ -2186,6 +2796,15 @@ def calc_sp_clicked():
         137: [478917,585343,718376,889418,1117474,1436752,1915669,2713864,4310255,9099427], 138: [519873,635401,779810,965479,1213038,1559620,2079494,2945949,4678860,9877594],
         139: [560849,685482,841274,1041577,1308648,1682547,2243396,3178144,5047641,10656131], 140: [601822,735560,902733,1117670,1404252,1805467,2407289,3410326,5416400,11434622]
     }
+
+    # Dynamically scale SP_GAP_TABLE based on actual server EXP in leveldata (column 'player')
+    for lvl in range(1, 141):
+        if lvl in SP_GAP_TABLE and lvl in BASE_EXP_TABLE and lvl in server_exp_by_lvl:
+            base_exp = BASE_EXP_TABLE[lvl]
+            srv_exp = server_exp_by_lvl[lvl]
+            if base_exp > 0 and srv_exp > 0 and srv_exp != base_exp:
+                ratio = float(srv_exp) / float(base_exp)
+                SP_GAP_TABLE[lvl] = [int(round(sp * ratio)) for sp in SP_GAP_TABLE[lvl]]
 
     remaining_ratio = 1.0 - (cur_perc / 100.0)
 
@@ -2385,9 +3004,6 @@ def _buy_items_get_price(item_id):
     except Exception:
         return 0
 
-def _buy_items_inventory_has(item_id):
-    return _buy_items_inventory_count(item_id=item_id) > 0
-
 def _buy_items_category(servername):
     name = str(servername or '').upper()
     if '_SHIELD_' in name:
@@ -2578,12 +3194,14 @@ def _buy_items_make_script(upgrades, startpos):
         'Constantinople_1': [
             'path,26959,-10636,2598,80',
             'walk,26959,-10627,2583,80',
+            'wait,500',
             'DoStorage',
             'walk,26959,-10631,2589,80',
             'walk,26959,-10641,2603,81',
             'walk,26959,-10651,2617,80',
             'walk,26959,-10662,2632,80',
             'walk,26959,-10667,2639,83',
+            'wait,500',
             'DoBlacksmith',
             'walk,26959,-10673,2646,83',
         ],
@@ -2608,10 +3226,12 @@ def _buy_items_make_script(upgrades, startpos):
         'Donwhang_1': [
             'path,26265,3567,1999,-106',
             'walk,26265,3574,1992,-106',
+            'wait,500',
             'DoStorage',
             'walk,26265,3568,2001,-106',
             'walk,26265,3564,2021,-106',
             'walk,26265,3567,2033,-106',
+            'wait,500',
             'DoBlacksmith',
             'walk,26265,3571,2040,-106',
         ],
@@ -2629,11 +3249,13 @@ def _buy_items_make_script(upgrades, startpos):
         'Hotan_1': [
             'path,23687,96,53,244',
             'walk,23687,102,56,244',
+            'wait,500',
             'DoStorage',
             'walk,23687,96,58,244',
             'walk,23687,87,63,244',
             'walk,23687,73,69,244',
             'walk,23687,62,73,243',
+            'wait,500',
             'DoBlacksmith',
             'walk,23687,52,75,243',
         ],
@@ -2652,6 +3274,7 @@ def _buy_items_make_script(upgrades, startpos):
         'Jangan_1': [
             'path,25000,6433,1073,-32',
             'walk,25000,6432,1064,-32',
+            'wait,500',
             'DoStorage',
             'walk,25000,6427,1067,-32',
             'walk,25000,6415,1076,-32',
@@ -2659,6 +3282,7 @@ def _buy_items_make_script(upgrades, startpos):
             'walk,25000,6393,1093,-29',
             'walk,25000,6386,1097,0',
             'walk,25000,6383,1098,0',
+            'wait,500',
             'DoBlacksmith',
             'walk,25000,6373,1099,0',
         ],
@@ -2680,6 +3304,7 @@ def _buy_items_make_script(upgrades, startpos):
         'Samarkand_1': [
             'path,27244,-5143,2817,180',
             'walk,27244,-5132,2805,180',
+            'wait,500',
             'DoStorage',
             'walk,27244,-5134,2811,180',
             'walk,27244,-5145,2832,180',
@@ -2690,6 +3315,7 @@ def _buy_items_make_script(upgrades, startpos):
             'walk,27499,-5189,2924,180',
             'walk,27499,-5195,2942,180',
             'walk,27499,-5196,2948,182',
+            'wait,500',
             'DoBlacksmith',
             'walk,27500,-5198,2957,180',
         ],
@@ -3132,7 +3758,7 @@ HOMETOWN_DEFAULTS = [
 hometown_rules = []
 hometown_state = None
 hometown_last_character = None
-hometown_last_tab1_signature = None
+hometown_last_tab2_signature = None
 hometown_last_check = 0.0
 auto_settings_signature = None
 
@@ -3145,7 +3771,7 @@ def _hometown_race_options():
 def _hometown_town_options():
     return ['Jangan', 'Donwhang', 'Hotan', 'Samarkand', 'Constantinople', 'Alexandria S', 'Alexandria N', 'Baghdad']
 
-def _hometown_build_tab1():
+def _hometown_build_tab2():
     global hometown_master_check
     x = 450
     hometown_master_check = QtBind.createCheckBox(tab2, 'hometown_master_clicked', '', x - 3, 5)
@@ -3171,7 +3797,7 @@ def _hometown_build_tab1():
             QtBind.createLabel(tab2, rule['town'], x + 120, yy + 2)
         rule['level_edit'] = QtBind.createLineEdit(tab2, str(rule['level']), x + 210, yy - 3, 45, 21)
 
-_hometown_build_tab1()
+_hometown_build_tab2()
 
 def _hometown_character_defaults():
     return {'hometown_rules': [dict(r, teleport=tuple(r['teleport']), spawn=tuple(r['spawn'])) for r in HOMETOWN_DEFAULTS]}
@@ -3191,7 +3817,7 @@ def _hometown_ensure_character():
     hometown_rules = rules
     return True
 
-def _hometown_refresh_tab1():
+def _hometown_refresh_tab2():
     if not _hometown_ensure_character():
         return
     settings = character_settings.get(current_character, {})
@@ -3205,7 +3831,7 @@ def _hometown_refresh_tab1():
         except Exception:
             pass
 
-def _hometown_read_tab1(save=True):
+def _hometown_read_tab2(save=True):
     global hometown_rules
     if not _hometown_ensure_character():
         return False
@@ -3256,7 +3882,7 @@ def hometown_master_clicked(checked):
     log('%s: Auto Hometown manually %s for [%s].' % (Plugin, 'enabled' if checked else 'disabled', current_character))
 
 def hometown_enable_clicked(checked):
-    _hometown_read_tab1(save=True)
+    _hometown_read_tab2(save=True)
 
 def _hometown_signature():
     sig = []
@@ -3327,7 +3953,7 @@ def _hometown_disable_through_level(level):
         character_settings[current_character]['hometown_rules'] = hometown_rules
         if not any(bool(item.get('enabled', False)) for item in hometown_rules):
             character_settings[current_character]['hometown_enabled'] = False
-        _hometown_refresh_tab1()
+        _hometown_refresh_tab2()
         save_config()
 
 def _hometown_finish(rule):
@@ -3395,7 +4021,7 @@ def _hometown_retry_or_disable():
         rule['enabled'] = False
         if not any(bool(item.get('enabled', False)) for item in hometown_rules):
             character_settings[current_character]['hometown_enabled'] = False
-        _hometown_refresh_tab1()
+        _hometown_refresh_tab2()
         save_config()
         hometown_state = None
         _ensure_bot_started('Auto Hometown')
@@ -3409,6 +4035,8 @@ def _auto_save_tab1_settings():
     global auto_settings_signature
     global enabled
     global solo
+    global random_area
+    global dont_change_back_to_lower_spots
     global members
     global levelOffset
     global BUY_GOLD_THRESHOLD
@@ -3420,6 +4048,8 @@ def _auto_save_tab1_settings():
         sig = (
             bool(QtBind.isChecked(tab1, checkEnable)),
             bool(QtBind.isChecked(tab1, checkSolo)),
+            bool(QtBind.isChecked(tab1, checkRandomArea)),
+            bool(QtBind.isChecked(tab1, checkNoDownlevel)),
             QtBind.text(tab1, editMembers).strip(),
             QtBind.text(tab1, editLevelOffset).strip(),
             bool(QtBind.isChecked(tab1, checkXControl)),
@@ -3444,14 +4074,16 @@ def _auto_save_tab1_settings():
     try:
         enabled = sig[0]
         solo = sig[1]
+        random_area = sig[2]
+        dont_change_back_to_lower_spots = sig[3]
         try:
-            m_val = int(sig[2])
+            m_val = int(sig[4])
             members = max(1, min(8, m_val))
         except Exception:
             pass
 
         try:
-            o_val = int(sig[3])
+            o_val = int(sig[5])
             levelOffset = max(-255, min(255, o_val))
         except Exception:
             pass
@@ -3465,7 +4097,7 @@ def _auto_save_tab1_settings():
         BUY_GOLD_THRESHOLD = threshold_value
         if 'buy_gold_threshold_edit' in globals():
             QtBind.setText(tab2, buy_gold_threshold_edit, str(threshold_value))
-        buy_keep_town_gold_enabled = sig[12]
+        buy_keep_town_gold_enabled = sig[14]
 
         save_character_settings()
         save_config()
@@ -3495,7 +4127,7 @@ def _hometown_loop():
     global hometown_state
     global hometown_last_check
     global hometown_last_character
-    global hometown_last_tab1_signature
+    global hometown_last_tab2_signature
 
     char = get_character_key()
     if not char:
@@ -3503,21 +4135,21 @@ def _hometown_loop():
     if char != hometown_last_character:
         hometown_last_character = char
         _hometown_ensure_character()
-        _hometown_refresh_tab1()
-        hometown_last_tab1_signature = _hometown_signature()
+        _hometown_refresh_tab2()
+        hometown_last_tab2_signature = _hometown_signature()
         hometown_state = None
         hometown_last_check = 0.0
         return
 
     sig = _hometown_signature()
-    if sig != hometown_last_tab1_signature:
+    if sig != hometown_last_tab2_signature:
         master_now = bool(sig[0][1]) if sig and sig[0][0] == 'master' else True
         if master_now:
-            _hometown_read_tab1(save=True)
+            _hometown_read_tab2(save=True)
         else:
             character_settings[current_character]['hometown_enabled'] = False
             save_config()
-        hometown_last_tab1_signature = sig
+        hometown_last_tab2_signature = sig
 
     now = time.time()
 
@@ -3703,17 +4335,14 @@ def handle_event(t, data):
 # Update Checker
 # ============================================================
 def check_for_update():
-    import urllib.request
-    import re
-    import ssl
-    
+    global update_available, latest_online_version
     try:
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
 
         url = "https://raw.githubusercontent.com/chefkoch1837/phBot/main/BetterTraining.py?t=" + str(int(time.time()))
-        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/User'})
         
         with urllib.request.urlopen(req, timeout=5, context=ctx) as response:
             content = response.read().decode('utf-8')
@@ -3733,13 +4362,18 @@ def check_for_update():
                 local_v = parse_v(PluginVersion)
                 
                 if online_v > local_v:
+                    update_available = True
+                    latest_online_version = online_version_str
                     msg = 'New version available: v%s > v%s' % (PluginVersion, online_version_str)
                     log('%s: %s' % (Plugin, msg))
                     log('BetterTraining: https://github.com/chefkoch1837/phBot/blob/main/BetterTraining.py')
                     
-                    # Update label text padded to 60 characters
+                    # Update label text in red and show 1-click update button
                     try:
-                        QtBind.setText(tab1, lbl_version, msg.ljust(60))
+                        red_msg = '<font color="red"><b>New version available: v%s &gt; v%s</b></font>' % (PluginVersion, online_version_str)
+                        QtBind.setText(tab1, lbl_version, red_msg)
+                        if current_view == 'main':
+                            QtBind.move(tab1, btn_update_github, 564, 16)
                     except Exception as ui_ex:
                         log('%s: Could not update UI label: %s' % (Plugin, ui_ex))
                 else:
@@ -3751,65 +4385,14 @@ def check_for_update():
         log('%s: Update Check failed: %s' % (Plugin, str(ex)))
 
 def _reload_spots_from_disk():
-    global config_last_mtime
-    global spots_by_section
-    if not os.path.exists(CONFIG_FILE):
-        return
-    try:
-        with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
-            lines = f.readlines()
-
-        new_spots_by_sec = {'Spots': []}
-        section = ''
-
-        for raw_line in lines:
-            line = raw_line.strip()
-            if not line or line.startswith('#'):
-                continue
-            if line.startswith('[') and line.endswith(']'):
-                section = line[1:-1].strip()
-                if section == 'Spots' or section.startswith('Spots_'):
-                    new_spots_by_sec.setdefault(section, [])
-                continue
-
-            if section == 'Spots' or section.startswith('Spots_'):
-                parts = line.split('|')
-                if len(parts) == 8:
-                    try:
-                        race = parts[0]
-                        if race in ['Europe', 'Chinese', 'All']:
-                            level = max(1, min(255, int(parts[1])))
-                            name = parts[2] if parts[2] else 'Unnamed'
-                            spot_item = {
-                                'race': race,
-                                'level': level,
-                                'name': name,
-                                'r': int(parts[3]),
-                                'x': int(parts[4]),
-                                'y': int(parts[5]),
-                                'z': int(parts[6]),
-                                'radius': max(0, min(255, int(parts[7])))
-                            }
-                            new_spots_by_sec.setdefault(section, []).append(spot_item)
-                    except Exception:
-                        pass
-
-        for s_list in new_spots_by_sec.values():
-            s_list.sort(key=lambda s: (s['level'], s['race']))
-
-        spots_by_section = new_spots_by_sec
-        update_active_spots()
-
-        try:
-            config_last_mtime = os.path.getmtime(CONFIG_FILE)
-        except Exception:
-            pass
-    except Exception as ex:
-        log('%s: Error reloading spots from disk: %s' % (Plugin, ex))
+    _read_spots_file()
 
 def event_loop():
     global buy_items_pending
     try:
+        if current_view == 'spot_manager' and not sm_click_timer:
+            start_sm_click_timer()
+        _check_list_click()
         _auto_save_tab1_settings()
         _hometown_loop()
         _buy_items_loop()
@@ -3818,6 +4401,508 @@ def event_loop():
             Timer(1.0, _buy_items_after_teleport, []).start()
     except Exception as ex:
         log('%s: BetterTraining loop error: %s' % (Plugin, ex))
+
+# ============================================================
+# Spot Manager Native Logic (100% QtBind)
+# ============================================================
+sm_all_mobs = []
+sm_filtered_mobs = []
+sm_loaded_db_path = None
+sm_last_mob_idx = -1
+sm_last_global_idx = -1
+sm_last_server_idx = -1
+sm_is_updating_list = False
+sm_click_timer = None
+
+def _sm_click_loop():
+    global sm_click_timer
+    sm_click_timer = None
+    if current_view != 'spot_manager':
+        return
+    try:
+        _check_list_click()
+    except Exception:
+        pass
+    if current_view == 'spot_manager':
+        try:
+            sm_click_timer = Timer(0.2, _sm_click_loop)
+            sm_click_timer.daemon = True
+            sm_click_timer.start()
+        except Exception:
+            pass
+
+def start_sm_click_timer():
+    global sm_click_timer
+    stop_sm_click_timer()
+    if current_view == 'spot_manager':
+        try:
+            sm_click_timer = Timer(0.2, _sm_click_loop)
+            sm_click_timer.daemon = True
+            sm_click_timer.start()
+        except Exception:
+            pass
+
+def stop_sm_click_timer():
+    global sm_click_timer
+    if sm_click_timer:
+        try:
+            sm_click_timer.cancel()
+        except Exception:
+            pass
+        sm_click_timer = None
+
+def _check_list_click():
+    global sm_last_mob_idx, sm_last_global_idx, sm_last_server_idx, sm_is_updating_list
+    if sm_is_updating_list or current_view != 'spot_manager':
+        return
+
+    # 1. Global Spots click
+    g_idx = QtBind.currentIndex(tab1, sm_global_list)
+    if g_idx != -1 and g_idx != sm_last_global_idx:
+        sm_last_global_idx = g_idx
+        g_spots = spots_by_section.get('Spots', [])
+        if 0 <= g_idx < len(g_spots):
+            sm_is_updating_list = True
+            try:
+                g_spots[g_idx]['checked'] = not g_spots[g_idx].get('checked', False)
+                sm_refresh_spots('global')
+            finally:
+                sm_is_updating_list = False
+                sm_last_global_idx = -1
+        return
+
+    # 2. Server Spots click
+    s_idx = QtBind.currentIndex(tab1, sm_server_list)
+    if s_idx != -1 and s_idx != sm_last_server_idx:
+        sm_last_server_idx = s_idx
+        sec = get_server_spot_section()
+        s_spots = spots_by_section.get(sec, [])
+        if 0 <= s_idx < len(s_spots):
+            sm_is_updating_list = True
+            try:
+                s_spots[s_idx]['checked'] = not s_spots[s_idx].get('checked', False)
+                sm_refresh_spots('server')
+            finally:
+                sm_is_updating_list = False
+                sm_last_server_idx = -1
+        return
+
+    # 3. Mob List click
+    mob_idx = QtBind.currentIndex(tab1, sm_mob_list)
+    if mob_idx != -1 and mob_idx != sm_last_mob_idx:
+        sm_last_mob_idx = mob_idx
+        if 0 <= mob_idx < len(sm_filtered_mobs):
+            sm_is_updating_list = True
+            try:
+                sm_filtered_mobs[mob_idx]['checked'] = not sm_filtered_mobs[mob_idx].get('checked', False)
+                sm_refresh_mob_list_ui()
+            finally:
+                sm_is_updating_list = False
+                sm_last_mob_idx = -1
+        return
+
+def get_server_spot_section():
+    try:
+        db_file = get_server_db_filename()
+        if db_file:
+            return 'Spots_' + db_file
+        server = get_server_name()
+        if server and server != 'UnknownServer':
+            return 'Spots_' + server + '.db3'
+    except Exception:
+        pass
+    return 'Spots_server.db3'
+
+def _query_server_mobs(db_path):
+    if not db_path or not os.path.exists(db_path):
+        return []
+    try:
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.create_function("floor", 1, lambda val: int(math.floor(float(val))) if val is not None else 0)
+        except Exception:
+            pass
+
+        sql = """
+        SELECT a.level, a.name, a.hp, b.region,
+            floor(((b.region & 255) - 135) * 192 + (b.x / 10)) AS X,
+            floor(((b.region / 256) - 92) * 192 + (b.y / 10)) AS Y,
+            floor(b.z / 10 + 1) AS Z
+        FROM monsters a
+        JOIN npcpos b ON a.id = b.id
+        LEFT JOIN zones c ON b.region = c.id
+        WHERE a.servername LIKE 'MOB_%'
+          AND a.servername NOT LIKE 'MOB_QT_%'
+          AND a.rarity = 0
+        ORDER BY a.level, a.hp, a.servername
+        """
+        try:
+            rows = conn.execute(sql).fetchall()
+        except Exception:
+            sql_fallback = """
+            SELECT a.level, a.name, a.hp, b.region,
+                floor(((b.region & 255) - 135) * 192 + (b.x / 10)) AS X,
+                floor(((b.region / 256) - 92) * 192 + (b.y / 10)) AS Y,
+                floor(b.z / 10 + 1) AS Z
+            FROM monsters a
+            JOIN npcpos b ON a.id = b.id
+            WHERE a.servername LIKE 'MOB_%'
+              AND a.servername NOT LIKE 'MOB_QT_%'
+              AND a.rarity = 0
+            ORDER BY a.level, a.hp, a.servername
+            """
+            rows = conn.execute(sql_fallback).fetchall()
+        conn.close()
+        return rows
+    except Exception as ex:
+        try:
+            log('%s: Error querying monsters: %s' % (Plugin, ex))
+        except Exception:
+            pass
+        return []
+
+def sm_load_db_mobs(force=False):
+    global sm_all_mobs, sm_loaded_db_path
+    db_path = find_client_db3_path()
+    if not db_path:
+        for d in _get_candidate_data_dirs():
+            if os.path.exists(d):
+                for f in glob.glob(os.path.join(d, '*.db3')):
+                    if not os.path.basename(f).lower().startswith('login'):
+                        db_path = f
+                        break
+            if db_path:
+                break
+    if not db_path or not os.path.exists(db_path):
+        QtBind.setText(tab1, sm_lbl_status, 'No database found!')
+        QtBind.setText(tab1, sm_lbl_db, 'DB: Not found')
+        return
+
+    if sm_all_mobs and sm_loaded_db_path == db_path and not force:
+        sm_filter_mobs()
+        return
+
+    sm_loaded_db_path = db_path
+    QtBind.setText(tab1, sm_lbl_db, 'DB: ' + os.path.basename(db_path))
+    rows = _query_server_mobs(db_path)
+    sm_all_mobs = []
+    for r in rows:
+        sm_all_mobs.append({
+            'level': int(r['level'] or 1),
+            'name': str(r['name'] or 'Unnamed'),
+            'hp': int(r['hp'] or 0),
+            'r': int(r['region'] or 0),
+            'x': int(r['X'] or 0),
+            'y': int(r['Y'] or 0),
+            'z': int(r['Z'] or 0)
+        })
+    sm_filter_mobs()
+
+def sm_refresh_mob_list_ui():
+    QtBind.clear(tab1, sm_mob_list)
+    for m in sm_filtered_mobs:
+        box = '[x] ' if m.get('checked') else '[ ] '
+        line = box + 'Lv.%d %s %dHP %d,%d,%d,%d' % (
+            m['level'],
+            m['name'][:10],
+            m['hp'],
+            m['r'],
+            m['x'],
+            m['y'],
+            m['z']
+        )
+        QtBind.append(tab1, sm_mob_list, line)
+
+    selected_count = sum(1 for m in sm_all_mobs if m.get('checked'))
+    QtBind.setText(tab1, sm_lbl_mob_count, '%d selected %d mobs shown (%d total)' % (selected_count, len(sm_filtered_mobs), len(sm_all_mobs)))
+
+def sm_filter_mobs():
+    global sm_filtered_mobs
+    search_txt = QtBind.text(tab1, sm_edit_search).strip().lower()
+    try:
+        min_lv = int(QtBind.text(tab1, sm_edit_min_lv).strip())
+    except Exception:
+        min_lv = 0
+    try:
+        max_lv = int(QtBind.text(tab1, sm_edit_max_lv).strip())
+    except Exception:
+        max_lv = 999
+
+    sm_filtered_mobs = []
+    for m in sm_all_mobs:
+        if not (min_lv <= m['level'] <= max_lv):
+            continue
+        if search_txt and search_txt not in m['name'].lower() and search_txt not in str(m['level']):
+            continue
+        sm_filtered_mobs.append(m)
+
+    sm_refresh_mob_list_ui()
+
+def sm_btn_filter_clicked():
+    sm_filter_mobs()
+
+def sm_btn_reset_clicked():
+    QtBind.setText(tab1, sm_edit_search, '')
+    QtBind.setText(tab1, sm_edit_min_lv, '1')
+    QtBind.setText(tab1, sm_edit_max_lv, '140')
+    sm_filter_mobs()
+
+def sm_btn_unselect_all_clicked():
+    for m in sm_all_mobs:
+        m['checked'] = False
+    for m in sm_filtered_mobs:
+        m['checked'] = False
+    sm_refresh_mob_list_ui()
+    QtBind.setText(tab1, sm_lbl_status, 'Unselected all mobs!')
+
+def sm_refresh_spots(which='all'):
+    sec = get_server_spot_section()
+    g_spots = spots_by_section.get('Spots', [])
+    s_spots = spots_by_section.get(sec, [])
+
+    if which in ('all', 'global'):
+        QtBind.clear(tab1, sm_global_list)
+        for s in g_spots:
+            box = '[x] ' if s.get('checked') else ''
+            line = box + 'Lv.%s %s [%s,%s,%s,%s] Range %s %s' % (
+                s.get('level', 1),
+                str(s.get('name', 'Unnamed'))[:10],
+                s.get('r', 0),
+                s.get('x', 0),
+                s.get('y', 0),
+                s.get('z', 0),
+                s.get('radius', 75),
+                s.get('race', 'All')
+            )
+            QtBind.append(tab1, sm_global_list, line)
+
+    if which in ('all', 'server'):
+        QtBind.clear(tab1, sm_server_list)
+        for s in s_spots:
+            box = '[x] ' if s.get('checked') else ''
+            line = box + 'Lv.%s %s [%s,%s,%s,%s] Range %s %s' % (
+                s.get('level', 1),
+                str(s.get('name', 'Unnamed'))[:10],
+                s.get('r', 0),
+                s.get('x', 0),
+                s.get('y', 0),
+                s.get('z', 0),
+                s.get('radius', 75),
+                s.get('race', 'All')
+            )
+            QtBind.append(tab1, sm_server_list, line)
+
+    QtBind.setText(tab1, sm_lbl_spots_count, 'Global: %d spots | Server: %d spots' % (len(g_spots), len(s_spots)))
+
+def sm_btn_all_global_clicked():
+    g_spots = spots_by_section.get('Spots', [])
+    if not g_spots:
+        return
+    any_unchecked = any(not s.get('checked') for s in g_spots)
+    for s in g_spots:
+        s['checked'] = any_unchecked
+    sm_refresh_spots('global')
+
+def sm_btn_all_server_clicked():
+    sec = get_server_spot_section()
+    s_spots = spots_by_section.get(sec, [])
+    if not s_spots:
+        return
+    any_unchecked = any(not s.get('checked') for s in s_spots)
+    for s in s_spots:
+        s['checked'] = any_unchecked
+    sm_refresh_spots('server')
+
+def sm_btn_add_global_clicked():
+    race_val = QtBind.text(tab1, sm_combo_race) or 'All'
+    try:
+        radius_val = int(QtBind.text(tab1, sm_edit_range).strip())
+    except Exception:
+        radius_val = 75
+
+    checked_mobs = [m for m in sm_all_mobs if m.get('checked')]
+    if not checked_mobs:
+        idx = QtBind.currentIndex(tab1, sm_mob_list)
+        if 0 <= idx < len(sm_filtered_mobs):
+            checked_mobs = [sm_filtered_mobs[idx]]
+
+    if not checked_mobs:
+        QtBind.setText(tab1, sm_lbl_status, 'Select a mob first!')
+        return
+
+    g_spots = spots_by_section.setdefault('Spots', [])
+    added = 0
+    for m in checked_mobs:
+        if not any(s['r'] == m['r'] and s['x'] == m['x'] and s['y'] == m['y'] and s['level'] == m['level'] for s in g_spots):
+            g_spots.append({
+                'race': race_val,
+                'level': m['level'],
+                'name': m['name'],
+                'r': m['r'],
+                'x': m['x'],
+                'y': m['y'],
+                'z': m['z'],
+                'radius': radius_val
+            })
+            added += 1
+        m['checked'] = False
+
+    sm_refresh_mob_list_ui()
+    if added > 0:
+        g_spots.sort(key=lambda s: (s['level'], s['race']))
+        save_spots_file()
+        update_active_spots()
+        sm_refresh_spots('global')
+        QtBind.setText(tab1, sm_lbl_status, 'Added %d to Global!' % added)
+        log('%s: Spot Manager - Added %d spot(s) to Global Spots' % (Plugin, added))
+    else:
+        QtBind.setText(tab1, sm_lbl_status, 'Spots already in Global!')
+
+def sm_btn_add_server_clicked():
+    race_val = QtBind.text(tab1, sm_combo_race) or 'All'
+    try:
+        radius_val = int(QtBind.text(tab1, sm_edit_range).strip())
+    except Exception:
+        radius_val = 75
+
+    checked_mobs = [m for m in sm_all_mobs if m.get('checked')]
+    if not checked_mobs:
+        idx = QtBind.currentIndex(tab1, sm_mob_list)
+        if 0 <= idx < len(sm_filtered_mobs):
+            checked_mobs = [sm_filtered_mobs[idx]]
+
+    if not checked_mobs:
+        QtBind.setText(tab1, sm_lbl_status, 'Select a mob first!')
+        return
+
+    sec = get_server_spot_section()
+    s_spots = spots_by_section.setdefault(sec, [])
+    added = 0
+    for m in checked_mobs:
+        if not any(s['r'] == m['r'] and s['x'] == m['x'] and s['y'] == m['y'] and s['level'] == m['level'] for s in s_spots):
+            s_spots.append({
+                'race': race_val,
+                'level': m['level'],
+                'name': m['name'],
+                'r': m['r'],
+                'x': m['x'],
+                'y': m['y'],
+                'z': m['z'],
+                'radius': radius_val
+            })
+            added += 1
+        m['checked'] = False
+
+    sm_refresh_mob_list_ui()
+    if added > 0:
+        s_spots.sort(key=lambda s: (s['level'], s['race']))
+        save_spots_file()
+        update_active_spots()
+        sm_refresh_spots('server')
+        QtBind.setText(tab1, sm_lbl_status, 'Added %d to Server!' % added)
+        log('%s: Spot Manager - Added %d spot(s) to [%s]' % (Plugin, added, sec))
+    else:
+        QtBind.setText(tab1, sm_lbl_status, 'Spots already in Server!')
+
+def sm_btn_rem_selected_clicked():
+    g_spots = spots_by_section.get('Spots', [])
+    sec = get_server_spot_section()
+    s_spots = spots_by_section.get(sec, [])
+
+    g_indices = [i for i, s in enumerate(g_spots) if s.get('checked')]
+    s_indices = [i for i, s in enumerate(s_spots) if s.get('checked')]
+
+    if not g_indices and not s_indices:
+        g_idx = QtBind.currentIndex(tab1, sm_global_list)
+        if 0 <= g_idx < len(g_spots):
+            g_indices = [g_idx]
+        s_idx = QtBind.currentIndex(tab1, sm_server_list)
+        if 0 <= s_idx < len(s_spots):
+            s_indices = [s_idx]
+
+    total_removed = len(g_indices) + len(s_indices)
+    if total_removed == 0:
+        QtBind.setText(tab1, sm_lbl_status, 'No spot selected!')
+        return
+
+    which_refresh = 'all'
+    if g_indices and not s_indices:
+        which_refresh = 'global'
+    elif s_indices and not g_indices:
+        which_refresh = 'server'
+
+    for i in sorted(g_indices, reverse=True):
+        g_spots.pop(i)
+
+    for i in sorted(s_indices, reverse=True):
+        s_spots.pop(i)
+
+    save_spots_file()
+    update_active_spots()
+    sm_refresh_spots(which_refresh)
+
+    parts = []
+    if g_indices:
+        parts.append('%d Global' % len(g_indices))
+    if s_indices:
+        parts.append('%d Server' % len(s_indices))
+    msg = 'Removed %s spot(s)!' % ' & '.join(parts)
+    QtBind.setText(tab1, sm_lbl_status, msg)
+    log('%s: Spot Manager - %s' % (Plugin, msg))
+
+def sm_btn_view_map_clicked():
+    m_checked = [m for m in sm_all_mobs if m.get('checked')]
+    if m_checked:
+        m = m_checked[0]
+        open_spot_in_map(m.get('x', 0), m.get('y', 0), m.get('z', 0), m.get('r', 0), m.get('name', 'Mob'))
+        QtBind.setText(tab1, sm_lbl_status, 'Opened map for: %s' % m.get('name', 'Mob'))
+        return
+
+    g_spots = spots_by_section.get('Spots', [])
+    g_checked = [s for s in g_spots if s.get('checked')]
+    if g_checked:
+        s = g_checked[0]
+        open_spot_in_map(s.get('x', 0), s.get('y', 0), s.get('z', 0), s.get('r', 0), s.get('name', 'Global Spot'))
+        QtBind.setText(tab1, sm_lbl_status, 'Opened map for: %s' % s.get('name', 'Global Spot'))
+        return
+
+    sec = get_server_spot_section()
+    s_spots = spots_by_section.get(sec, [])
+    s_checked = [s for s in s_spots if s.get('checked')]
+    if s_checked:
+        s = s_checked[0]
+        open_spot_in_map(s.get('x', 0), s.get('y', 0), s.get('z', 0), s.get('r', 0), s.get('name', 'Server Spot'))
+        QtBind.setText(tab1, sm_lbl_status, 'Opened map for: %s' % s.get('name', 'Server Spot'))
+        return
+
+    m_idx = QtBind.currentIndex(tab1, sm_mob_list)
+    if 0 <= m_idx < len(sm_filtered_mobs):
+        m = sm_filtered_mobs[m_idx]
+        open_spot_in_map(m.get('x', 0), m.get('y', 0), m.get('z', 0), m.get('r', 0), m.get('name', 'Mob'))
+        QtBind.setText(tab1, sm_lbl_status, 'Opened map for: %s' % m.get('name', 'Mob'))
+        return
+
+    g_idx = QtBind.currentIndex(tab1, sm_global_list)
+    if 0 <= g_idx < len(g_spots):
+        s = g_spots[g_idx]
+        open_spot_in_map(s.get('x', 0), s.get('y', 0), s.get('z', 0), s.get('r', 0), s.get('name', 'Global Spot'))
+        QtBind.setText(tab1, sm_lbl_status, 'Opened map for: %s' % s.get('name', 'Global Spot'))
+        return
+
+    s_idx = QtBind.currentIndex(tab1, sm_server_list)
+    if 0 <= s_idx < len(s_spots):
+        s = s_spots[s_idx]
+        open_spot_in_map(s.get('x', 0), s.get('y', 0), s.get('z', 0), s.get('r', 0), s.get('name', 'Server Spot'))
+        QtBind.setText(tab1, sm_lbl_status, 'Opened map for: %s' % s.get('name', 'Server Spot'))
+        return
+
+    pos = get_position()
+    if pos:
+        open_spot_in_map(pos['x'], pos['y'], pos['z'], pos['region'], 'Current Position')
+        QtBind.setText(tab1, sm_lbl_status, 'Opened map: Current Position')
+    else:
+        QtBind.setText(tab1, sm_lbl_status, 'Select a mob or spot first!')
 
 # ============================================================
 # Startup
