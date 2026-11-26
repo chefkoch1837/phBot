@@ -17,7 +17,7 @@ import webbrowser
 # ============================================================
 # ============================================================
 Plugin = 'BetterTraining'
-PluginVersion = '1.02'
+PluginVersion = '1.03'
 
 # ============================================================
 # Globals
@@ -54,6 +54,8 @@ area_change_pending = False
 pending_area = None
 area_change_timer = None
 area_change_stage = 0
+area_change_start_time = 0.0
+last_spot_check = 0.0
 # 1 = local STOP -> delay 1
 # 2 = local CHANGE AREA/RANGE -> delay 2
 # 3 = local START done -> chat STOP -> delay 1
@@ -516,7 +518,7 @@ sm_btn_reset = QtBind.createButton(tab1, 'sm_btn_reset_clicked', '              
 sm_btn_unselect_all = QtBind.createButton(tab1, 'sm_btn_unselect_all_clicked', 'Unselect all', 182, HIDE_Y + 46)
 
 sm_mob_list = QtBind.createList(tab1, 2, HIDE_Y + 68, 265, 230)
-sm_lbl_mob_count = QtBind.createLabel(tab1, '00000 selected 00000 mobs shown (00000 total)' + ('\u00A0' * 100), 2, HIDE_Y + 277)
+sm_lbl_mob_count = QtBind.createLabel(tab1, '99999 selected, 99999 shown (99999 total)     ', 2, HIDE_Y + 277)
 
 # Middle Column: Add Settings & Action Buttons (Width ~124, x=270)
 sm_lbl_add_opts = QtBind.createLabel(tab1, '<b>Add Settings:</b>', 270, HIDE_Y + 28)
@@ -848,6 +850,8 @@ def get_default_character_settings():
 def finish_loading_character_settings():
     global loading_character_settings
     loading_character_settings = False
+    if enabled and _bot_is_running():
+        check_party()
 
 # ============================================================
 # Load & Save Character Settings
@@ -1132,6 +1136,8 @@ def checkEnable_clicked(checked):
     save_config()
     if enabled:
         log('%s: Plugin enabled for [%s]' % (Plugin, current_character))
+        if _bot_is_running():
+            check_party()
     else:
         log('%s: Plugin disabled for [%s]' % (Plugin, current_character))
 
@@ -1146,6 +1152,8 @@ def checkSolo_clicked(checked):
         log('%s: Solo mode enabled for [%s]' % (Plugin, current_character))
     else:
         log('%s: Party mode enabled for [%s]' % (Plugin, current_character))
+    if enabled and _bot_is_running():
+        check_party()
 
 def checkRandomArea_clicked(checked):
     global random_area
@@ -1229,60 +1237,76 @@ def send_xcontrol_party(message):
     if not message:
         return True
     try:
-        result = phBotChat.Party(message)
-        if result:
-            log('%s: Party command sent: [%s]' % (Plugin, message))
+        msg_str = str(message).strip()
+        if not msg_str:
             return True
-        log('%s: Failed to send Party command: [%s]' % (Plugin, message))
+        result = phBotChat.Party(msg_str)
+        if result:
+            log('%s: Party command sent: [%s]' % (Plugin, msg_str))
+            return True
+        log('%s: Failed to send Party command: [%s] (Not in party or chat blocked)' % (Plugin, msg_str))
     except Exception as ex:
         log('%s: Chat error: %s' % (Plugin, ex))
     return False
 
 def format_xcontrol_command(template, spot):
     if not spot:
-        return template
-    values = {
-        'x': str(spot.get('x', '')),
-        'y': str(spot.get('y', '')),
-        'r': str(spot.get('r', '')),
-        'z': str(spot.get('z', '')),
-        'region': str(spot.get('r', '')),
-        'radius': str(spot.get('radius', '')),
-        'range': str(spot.get('radius', '')),
-        'Range': str(spot.get('radius', '')),
-        'spot': str(spot.get('name', '')),
-        'level': str(spot.get('level', '')),
-        'race': str(spot.get('race', '')),
-        'char': str(get_character_name() or '')
-    }
-    command = template
-    replacements = [
-        ('%Range%', values['Range']),
-        ('%Range', values['Range']),
-        ('%X%', values['x']),
-        ('%Y%', values['y']),
-        ('%R%', values['R']),
-        ('%Z%', values['z']),
-        ('x%', values['x']),
-        ('y%', values['y']),
-        ('r%', values['r']),
-        ('z%', values['z']),
-        ('{x}', values['x']),
-        ('{y}', values['y']),
-        ('{r}', values['r']),
-        ('{z}', values['z']),
-        ('{region}', values['region']),
-        ('{radius}', values['radius']),
-        ('{range}', values['range']),
-        ('{Range}', values['Range']),
-        ('{spot}', values['spot']),
-        ('{level}', values['level']),
-        ('{race}', values['race']),
-        ('{char}', values['char'])
-    ]
-    for placeholder, value in replacements:
-        command = command.replace(placeholder, value)
-    return command
+        return template or ''
+    try:
+        r_val = str(spot.get('r', ''))
+        x_val = str(spot.get('x', ''))
+        y_val = str(spot.get('y', ''))
+        z_val = str(spot.get('z', ''))
+        rad_val = str(spot.get('radius', ''))
+        values = {
+            'x': x_val,
+            'X': x_val,
+            'y': y_val,
+            'Y': y_val,
+            'r': r_val,
+            'R': r_val,
+            'z': z_val,
+            'Z': z_val,
+            'region': r_val,
+            'radius': rad_val,
+            'range': rad_val,
+            'Range': rad_val,
+            'spot': str(spot.get('name', '')),
+            'level': str(spot.get('level', '')),
+            'race': str(spot.get('race', '')),
+            'char': str(get_character_name() or '')
+        }
+        command = str(template or '')
+        replacements = [
+            ('%Range%', values['Range']),
+            ('%Range', values['Range']),
+            ('%X%', values['x']),
+            ('%Y%', values['y']),
+            ('%R%', values['r']),
+            ('%Z%', values['z']),
+            ('x%', values['x']),
+            ('y%', values['y']),
+            ('r%', values['r']),
+            ('z%', values['z']),
+            ('{x}', values['x']),
+            ('{y}', values['y']),
+            ('{r}', values['r']),
+            ('{z}', values['z']),
+            ('{region}', values['region']),
+            ('{radius}', values['radius']),
+            ('{range}', values['range']),
+            ('{Range}', values['Range']),
+            ('{spot}', values['spot']),
+            ('{level}', values['level']),
+            ('{race}', values['race']),
+            ('{char}', values['char'])
+        ]
+        for placeholder, value in replacements:
+            command = command.replace(placeholder, value)
+        return command
+    except Exception as ex:
+        log('%s: Error formatting xControl command: %s' % (Plugin, ex))
+        return template or ''
 
 def send_xcontrol_stop(spot=None):
     if xcontrol_enabled:
@@ -1642,9 +1666,13 @@ def return_to_town_after_death_timeout():
 def start_chat_area_change(area):
     global area_change_stage
     global area_change_pending
+    global pending_area
 
     if not xcontrol_enabled:
         area_change_pending = False
+        pending_area = None
+        area_change_stage = 0
+        reset_area_change_death_timer()
         return
     area_change_stage = 3
     send_xcontrol_stop(area)
@@ -1662,6 +1690,7 @@ def continue_chat_area_change():
     area = pending_area
     if area_change_stage == 3:
         send_xcontrol_setpos(area)
+        time.sleep(0.2)
         send_xcontrol_setrange(area)
         area_change_stage = 5
         schedule_area_change(xcontrol_start_delay_ms / 1000.0)
@@ -1839,8 +1868,10 @@ def start_area_change(newArea):
     global area_change_stage
     global area_change_death_remaining
     global last_assigned_spot_level
+    global area_change_start_time
 
     area_change_pending = True
+    area_change_start_time = time.time()
     pending_area = newArea
     last_assigned_spot_level = newArea.get('level')
     area_change_stage = 1
@@ -2101,6 +2132,9 @@ def _read_spots_file():
     except Exception as ex:
         log('%s: Error reading spots file: %s' % (Plugin, ex))
 
+def _buy_items_max_allowed(servername):
+    return 2 if '_RING_' in str(servername or '').upper() else 1
+
 def save_character_file(character=None):
     if not character:
         character = current_character
@@ -2139,8 +2173,13 @@ def save_character_file(character=None):
                     bought_names = []
                     for item_name in settings.get('bought_items', []):
                         item_name = str(item_name or '').strip()
-                        if item_name and not item_name.isdigit() and item_name not in bought_names:
-                            bought_names.append(item_name)
+                        if item_name and not item_name.isdigit():
+                            name_u = item_name.upper()
+                            max_allowed = _buy_items_max_allowed(name_u)
+                            current_count = sum(1 for v in bought_names if v.strip().upper() == name_u)
+                            if current_count < max_allowed:
+                                bought_names.append(item_name)
+                    settings['bought_items'] = bought_names
                     f.write('bought_items=%s\n' % ','.join(bought_names))
                     f.write('solo=%d\n' % (1 if settings.get('solo') else 0))
                     f.write('random_area=%d\n' % (1 if settings.get('random_area') else 0))
@@ -3042,10 +3081,73 @@ def _buy_items_character_gender(equipped_items):
         pass
     return None
 
-def _buy_items_find_upgrades(db_path, race, char_level, mastery_level=None, bought_item_ids=None):
+def _buy_items_count_in_inventory(item_name, item_id=0):
+    name_upper = str(item_name or '').strip().upper()
+    if not name_upper:
+        return 0
+    count = 0
+    try:
+        inv = get_inventory() or {}
+        items_list = inv.get('items') or []
+        for entry in items_list:
+            if not entry:
+                continue
+            matched = False
+            if item_id > 0:
+                for key in ('model', 'id', 'item_id'):
+                    try:
+                        if int(entry.get(key, -1)) == item_id:
+                            matched = True
+                            break
+                    except Exception:
+                        pass
+            if not matched:
+                entry_sn = str(entry.get('servername') or '').strip().upper()
+                if not entry_sn:
+                    try:
+                        data = get_item(int(entry.get('model', 0))) or {}
+                        entry_sn = str(data.get('servername') or '').strip().upper()
+                    except Exception:
+                        pass
+                if entry_sn == name_upper:
+                    matched = True
+            if matched:
+                count += max(1, int(entry.get('quantity', 1) or 1))
+    except Exception:
+        pass
+    return count
+
+def _buy_items_log_purchased(char_key, item_name):
+    item_name = str(item_name or '').strip()
+    if not item_name or item_name.isdigit():
+        return False
+    if not char_key:
+        char_key = get_character_key()
+    settings = character_settings.get(char_key) if char_key else None
+    if not isinstance(settings, dict):
+        return False
+    bought = settings.setdefault('bought_items', [])
+    name_upper = item_name.upper()
+    max_allowed = _buy_items_max_allowed(name_upper)
+    current_count = sum(1 for v in bought if str(v or '').strip().upper() == name_upper)
+    if current_count < max_allowed:
+        bought.append(item_name)
+        save_character_file(char_key)
+        if char_key == current_character:
+            save_config()
+        log('%s: Buy items: Logged purchase of %s (%d/%d) for character.' %
+            (Plugin, item_name, current_count + 1, max_allowed))
+        return True
+    return False
+
+def _buy_items_find_upgrades(db_path, race, char_level, mastery_level=None, bought_item_ids=None, char_key=None):
     bought_values = [str(v).strip() for v in (bought_item_ids or []) if str(v).strip()]
-    bought_names = {v.upper() for v in bought_values if not v.isdigit()}
-    legacy_bought_ids = {int(v) for v in bought_values if v.isdigit() and int(v) > 0}
+    bought_item_counts = {}
+    for v in bought_values:
+        if not v.isdigit():
+            v_u = v.upper()
+            bought_item_counts[v_u] = bought_item_counts.get(v_u, 0) + 1
+    legacy_bought_ids = [int(v) for v in bought_values if v.isdigit() and int(v) > 0]
     inv = get_inventory() or {}
     items = inv.get('items') or []
     equipped = []
@@ -3078,13 +3180,18 @@ def _buy_items_find_upgrades(db_path, race, char_level, mastery_level=None, boug
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     upgrades = {}
+    planned_item_counts = {}
     try:
         if legacy_bought_ids:
             placeholders = ','.join('?' for _ in legacy_bought_ids)
             try:
                 legacy_rows = conn.execute('SELECT id, servername FROM items WHERE id IN (%s)' % placeholders,
                                            tuple(legacy_bought_ids)).fetchall()
-                bought_names.update(str(r['servername'] or '').strip().upper() for r in legacy_rows if r['servername'])
+                id_to_sn = {int(r['id']): str(r['servername'] or '').strip().upper() for r in legacy_rows if r['servername']}
+                for lid in legacy_bought_ids:
+                    sn = id_to_sn.get(lid)
+                    if sn:
+                        bought_item_counts[sn] = bought_item_counts.get(sn, 0) + 1
             except Exception:
                 pass
         for slot, current, equipped_entry in equipped:
@@ -3112,8 +3219,11 @@ def _buy_items_find_upgrades(db_path, race, char_level, mastery_level=None, boug
 
             best_item = None
             for row in rows:
-                servername = str(row['servername'] or '')
-                if servername.strip().upper() in bought_names:
+                servername = str(row['servername'] or '').strip()
+                servername_u = servername.upper()
+                max_allowed = _buy_items_max_allowed(servername_u)
+                already_used = bought_item_counts.get(servername_u, 0) + planned_item_counts.get(servername_u, 0)
+                if already_used >= max_allowed:
                     continue
                 if race == 'Chinese' and '_CH_' not in servername:
                     continue
@@ -3134,6 +3244,9 @@ def _buy_items_find_upgrades(db_path, race, char_level, mastery_level=None, boug
                 candidate_key = str(best_item.get('servername') or '').strip().upper()
                 if candidate_key and bag_item_counts.get(candidate_key, 0) > 0:
                     bag_item_counts[candidate_key] -= 1
+                    planned_item_counts[candidate_key] = planned_item_counts.get(candidate_key, 0) + 1
+                    if char_key:
+                        _buy_items_log_purchased(char_key, candidate_key)
                     log('%s: Buy items: %s is already in inventory; skipping purchase for slot %d.' % (Plugin, best_item.get('name') or best_item.get('servername'), slot))
                     continue
                 current_label = '%s Lv.%d' % (current.get('name') or current.get('servername') or 'Unknown', current_level)
@@ -3142,6 +3255,7 @@ def _buy_items_find_upgrades(db_path, race, char_level, mastery_level=None, boug
                 best_item['slot'] = slot
                 best_item['current_level'] = current_level
                 upgrades[slot] = best_item
+                planned_item_counts[candidate_key] = planned_item_counts.get(candidate_key, 0) + 1
 
         available = {}
         for candidate in upgrades.values():
@@ -3194,7 +3308,7 @@ def _buy_items_make_script(upgrades, startpos):
         'Constantinople_1': [
             'path,26959,-10636,2598,80',
             'walk,26959,-10627,2583,80',
-            'wait,500',
+            'wait,1500',
             'DoStorage',
             'walk,26959,-10631,2589,80',
             'walk,26959,-10641,2603,81',
@@ -3226,7 +3340,7 @@ def _buy_items_make_script(upgrades, startpos):
         'Donwhang_1': [
             'path,26265,3567,1999,-106',
             'walk,26265,3574,1992,-106',
-            'wait,500',
+            'wait,1500',
             'DoStorage',
             'walk,26265,3568,2001,-106',
             'walk,26265,3564,2021,-106',
@@ -3249,7 +3363,7 @@ def _buy_items_make_script(upgrades, startpos):
         'Hotan_1': [
             'path,23687,96,53,244',
             'walk,23687,102,56,244',
-            'wait,500',
+            'wait,1500',
             'DoStorage',
             'walk,23687,96,58,244',
             'walk,23687,87,63,244',
@@ -3274,7 +3388,8 @@ def _buy_items_make_script(upgrades, startpos):
         'Jangan_1': [
             'path,25000,6433,1073,-32',
             'walk,25000,6432,1064,-32',
-            'wait,500',
+            'walk,25000,6432,1062,-32',
+            'wait,1500',
             'DoStorage',
             'walk,25000,6427,1067,-32',
             'walk,25000,6415,1076,-32',
@@ -3304,7 +3419,7 @@ def _buy_items_make_script(upgrades, startpos):
         'Samarkand_1': [
             'path,27244,-5143,2817,180',
             'walk,27244,-5132,2805,180',
-            'wait,500',
+            'wait,1500',
             'DoStorage',
             'walk,27244,-5134,2811,180',
             'walk,27244,-5145,2832,180',
@@ -3433,15 +3548,21 @@ def _buy_items_after_teleport():
                         name = id_to_name.get(int(text_value), '')
                     else:
                         name = text_value
-                    if name and name not in migrated_names:
-                        migrated_names.append(name)
+                    name_u = name.strip().upper()
+                    if name and not name.isdigit():
+                        max_allowed = _buy_items_max_allowed(name_u)
+                        current_count = sum(1 for v in migrated_names if v.strip().upper() == name_u)
+                        if current_count < max_allowed:
+                            migrated_names.append(name)
                 char_settings['bought_items'] = migrated_names
                 bought_item_ids = migrated_names
-                save_config()
+                save_character_file(char_key)
+                if char_key == current_character:
+                    save_config()
             except Exception as migration_error:
                 log('%s: Buy items: could not migrate old bought_items IDs: %s' % (Plugin, migration_error))
 
-        upgrades = _buy_items_find_upgrades(db_path, race, char_level, mastery_level, bought_item_ids)
+        upgrades = _buy_items_find_upgrades(db_path, race, char_level, mastery_level, bought_item_ids, char_key=char_key)
         if not upgrades:
             log('%s: Buy items: no higher NPC equipment available within character/mastery level limits.' % Plugin)
             return
@@ -3485,51 +3606,26 @@ def _buy_items_loop():
             return False
             
         name_upper = item_name.upper()
-        if '_RING_' in name_upper:
-            target_count = 2
-        else:
-            target_count = 1
-            
-        bag_count = 0
-        try:
-            inventory = get_inventory() or {}
-            items_list = inventory.get('items') or []
-            for entry in items_list[13:]:
-                if not entry:
-                    continue
-                matched = False
-                for key in ('model', 'id', 'item_id'):
-                    try:
-                        if int(entry.get(key, -1)) == item_id:
-                            matched = True
-                            break
-                    except Exception:
-                        pass
-                if not matched:
-                    entry_sn = str(entry.get('servername') or '').strip().upper()
-                    if entry_sn == name_upper:
-                        matched = True
-                if matched:
-                    bag_count += max(1, int(entry.get('quantity', 1) or 1))
-        except Exception:
-            pass
-
-        if bag_count >= target_count:
+        max_allowed = _buy_items_max_allowed(name_upper)
+        inv_count = _buy_items_count_in_inventory(item_name, item_id)
+        if inv_count > 0:
             key = state.get('character_key')
             settings = character_settings.get(key) if key else None
             if isinstance(settings, dict):
                 bought = settings.setdefault('bought_items', [])
-                normalized = []
-                for value in bought:
-                    value = str(value or '').strip()
-                    if value and not value.isdigit() and value not in normalized:
-                        normalized.append(value)
-                if item_name not in normalized:
-                    normalized.append(item_name)
-                settings['bought_items'] = normalized
-                save_config()
-                log('%s: Buy items: confirmed %d of %s in inventory (target: %d); saved servername.' %
-                    (Plugin, bag_count, item_name, target_count))
+                current_count = sum(1 for v in bought if str(v or '').strip().upper() == name_upper)
+                target_count = min(inv_count, max_allowed)
+                added_any = False
+                while current_count < target_count:
+                    bought.append(item_name)
+                    current_count += 1
+                    added_any = True
+                    log('%s: Buy items: confirmed %s in inventory (%d/%d); saved servername.' %
+                        (Plugin, item_name, current_count, max_allowed))
+                if added_any:
+                    save_character_file(key)
+                    if key == current_character:
+                        save_config()
             return True
         return False
 
@@ -3637,6 +3733,9 @@ def _buy_items_loop():
                 return
             state['simulated_gold'] -= price
             log('%s: Buy items: wait finished, simulated gold reduced. Moving to next item.' % Plugin)
+            bought_item_entry = dict(item)
+            state.setdefault('purchased_items', []).append(bought_item_entry)
+            _buy_items_log_purchased(state.get('character_key'), bought_item_entry.get('servername'))
             state['buy_index'] = idx + 1
             state['buy_waiting'] = False
             state['started'] = now
@@ -4317,13 +4416,16 @@ def teleported():
         log('%s: Buy items: teleport trigger failed: %s' % (Plugin, ex))
 
 def handle_joymax(opcode, data):
-    if enabled and opcode == 0x3056:
+    if enabled and opcode in (0x3054, 0x3056):
         check_party()
     return True
 
 def handle_event(t, data):
     global area_change_pending
     global area_change_death_remaining
+
+    if t == 4 and enabled:
+        check_party()
 
     if t == 7 and area_change_pending and area_change_stage in (1, 2):
         area_change_death_remaining = DEATH_WAIT_TIMEOUT
@@ -4387,6 +4489,39 @@ def check_for_update():
 def _reload_spots_from_disk():
     _read_spots_file()
 
+def _training_spot_loop():
+    global last_spot_check
+    global area_change_pending
+    global pending_area
+    global area_change_stage
+
+    if not enabled:
+        return
+
+    now = time.time()
+    if area_change_pending:
+        if area_change_start_time > 0 and (now - area_change_start_time > 60.0):
+            log('%s: Warning: Area change pending timed out (>60s). Resetting area change state.' % Plugin)
+            area_change_pending = False
+            pending_area = None
+            area_change_stage = 0
+            reset_area_change_death_timer()
+        return
+
+    if globals().get('buy_items_state') is not None or globals().get('hometown_state') is not None:
+        return
+
+    if now - last_spot_check < 3.0:
+        return
+    last_spot_check = now
+
+    if not _bot_is_running():
+        return
+    if not is_character_alive():
+        return
+
+    check_party()
+
 def event_loop():
     global buy_items_pending
     try:
@@ -4396,6 +4531,7 @@ def event_loop():
         _auto_save_tab1_settings()
         _hometown_loop()
         _buy_items_loop()
+        _training_spot_loop()
         if buy_items_pending and not hometown_state and not buy_items_state:
             buy_items_pending = False
             Timer(1.0, _buy_items_after_teleport, []).start()
@@ -4615,7 +4751,7 @@ def sm_refresh_mob_list_ui():
         QtBind.append(tab1, sm_mob_list, line)
 
     selected_count = sum(1 for m in sm_all_mobs if m.get('checked'))
-    QtBind.setText(tab1, sm_lbl_mob_count, '%d selected %d mobs shown (%d total)' % (selected_count, len(sm_filtered_mobs), len(sm_all_mobs)))
+    QtBind.setText(tab1, sm_lbl_mob_count, '%d selected, %d shown (%d total)' % (selected_count, len(sm_filtered_mobs), len(sm_all_mobs)))
 
 def sm_filter_mobs():
     global sm_filtered_mobs
